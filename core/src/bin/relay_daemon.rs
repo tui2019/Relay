@@ -114,8 +114,16 @@ enum DaemonCommand {
         action: String,
         x: f32,
         y: f32,
+        #[serde(default)]
         view_width: f32,
+        #[serde(default)]
         view_height: f32,
+    },
+    AppcastScroll {
+        delta_x: f32,
+        delta_y: f32,
+        x: f32,
+        y: f32,
     },
     AppcastKey {
         keycode: i32,
@@ -1549,6 +1557,7 @@ async fn run_devicelink_session(
         Duration::from_secs(15),
     );
     let mut ka_seq: u32 = 1;
+    let mut last_rx_at = tokio::time::Instant::now();
 
     let result: Result<(), String> = loop {
         tokio::select! {
@@ -1556,6 +1565,10 @@ async fn run_devicelink_session(
                 break Ok(());
             }
             _ = keepalive_tick.tick() => {
+                // Detect silently dropped / half-open Wi-Fi LAN TCP connections (e.g. after Android Doze)
+                if last_rx_at.elapsed() > Duration::from_secs(38) {
+                    break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
+                }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
                 if let Err(e) = write_framed_half(&mut tcp_write, &ka_enc).await {
@@ -1774,7 +1787,10 @@ async fn run_devicelink_session(
             }
             maybe_frame = tcp_frame_rx.recv() => {
                 let enc = match maybe_frame {
-                    Some(Ok(b)) => b,
+                    Some(Ok(b)) => {
+                        last_rx_at = tokio::time::Instant::now();
+                        b
+                    }
                     Some(Err(e)) => break Err(e),
                     None => break Err("TCP reader closed".into()),
                 };
@@ -2829,17 +2845,22 @@ async fn main() {
                         height,
                         dpi,
                     } => {
-                        // Stop any existing AppCast session first
-                        if let Some(prev) = active_appcast.lock().await.take() {
+                        // Stop any existing AppCast session first and give the phone a brief moment
+                        // to observe TCP FIN and release its previous VirtualDevice cleanly.
+                        let had_prev = active_appcast.lock().await.take();
+                        if let Some(prev) = had_prev {
                             prev.shutdown();
-                            let mut st = state.lock().await;
-                            st.appcast_active = false;
-                            st.emit_status();
+                            {
+                                let mut st = state.lock().await;
+                                st.appcast_active = false;
+                                st.emit_status();
+                            }
+                            tokio::time::sleep(Duration::from_millis(180)).await;
                         }
 
-                        let req_w = width.unwrap_or(540).max(240);
-                        let req_h = height.unwrap_or(960).max(320);
-                        let req_dpi = dpi.unwrap_or(240).max(120);
+                        let req_w = width.unwrap_or(864).max(240);
+                        let req_h = height.unwrap_or(1920).max(320);
+                        let req_dpi = dpi.unwrap_or(360).max(120);
                         let peer_hint = state.lock().await.peer_lan_addr;
                         let local_ip = local_lan_ipv4(peer_hint);
                         let local_ip_str = local_ip.to_string();
@@ -3037,6 +3058,10 @@ async fn main() {
                             }
                             Err(e) => {
                                 log_msg(format!("StartAppcast failed: {e}"));
+                                if e.contains("Timed out waiting for EstablishOpenScreenConnection") {
+                                    log_msg("DeviceLink RPC timed out; recycling DeviceLink connection...");
+                                    let _ = cancel_dl_tx.try_send(());
+                                }
                                 emit_json(&DaemonEvent::ActionResult {
                                     action: "start_appcast".into(),
                                     ok: false,
@@ -3062,17 +3087,13 @@ async fn main() {
                         action,
                         x,
                         y,
-                        view_width,
-                        view_height,
+                        view_width: _,
+                        view_height: _,
                     } => {
                         let mut guard = active_appcast.lock().await;
                         if let Some(ref mut ac) = *guard {
                             ac.touch_seq += 1;
                             let seq = ac.touch_seq;
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
                             let mut pointers = Vec::new();
                             let mut tombstones = Vec::new();
                             match action.as_str() {
@@ -3119,14 +3140,40 @@ async fn main() {
                                     }
                                 }
                             }
+                            // IMPORTANT (`kbb.java:238-293`): slots 2 & 3 are scroll_x/scroll_y
+                            // and MUST be 0.0 for touch events!
                             let fb = build_touch_frame(
                                 seq,
-                                view_width.max(1.0),
-                                view_height.max(1.0),
-                                now_ms,
+                                0.0,
+                                0.0,
+                                0,
                                 &pointers,
                                 &tombstones,
                                 None,
+                            );
+                            let touch = ac.touch.clone();
+                            drop(guard);
+                            let _ = touch.send_touch_flatbuf(&fb).await;
+                        }
+                    }
+                    DaemonCommand::AppcastScroll {
+                        delta_x,
+                        delta_y,
+                        x,
+                        y,
+                    } => {
+                        let mut guard = active_appcast.lock().await;
+                        if let Some(ref mut ac) = *guard {
+                            ac.touch_seq += 1;
+                            let seq = ac.touch_seq;
+                            let fb = build_touch_frame(
+                                seq,
+                                delta_x,
+                                delta_y,
+                                0,
+                                &[],
+                                &[],
+                                Some((x, y)),
                             );
                             let touch = ac.touch.clone();
                             drop(guard);

@@ -68,6 +68,8 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 @interface RelayAppCastView : NSView
 @property (nonatomic, strong) AVSampleBufferDisplayLayer *displayLayer;
 @property (nonatomic, copy) RelayCommandSink commandSink;
+@property (nonatomic, assign) NSInteger requestedWidth;
+@property (nonatomic, assign) NSInteger requestedHeight;
 @property (nonatomic, assign) NSInteger streamWidth;
 @property (nonatomic, assign) NSInteger streamHeight;
 @property (nonatomic, assign) BOOL pointerDown;
@@ -79,14 +81,36 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     self = [super initWithFrame:frameRect];
     if (self) {
         self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor blackColor].CGColor;
         _displayLayer = [AVSampleBufferDisplayLayer layer];
         _displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         _displayLayer.backgroundColor = [NSColor blackColor].CGColor;
-        self.layer = _displayLayer;
-        _streamWidth = 540;
-        _streamHeight = 960;
+        _displayLayer.frame = self.bounds;
+        _displayLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [self.layer addSublayer:_displayLayer];
+        _requestedWidth = 864;
+        _requestedHeight = 1920;
+        _streamWidth = 864;
+        _streamHeight = 1920;
     }
     return self;
+}
+
+- (void)layout {
+    [super layout];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.displayLayer.frame = self.bounds;
+    CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
+    self.displayLayer.contentsScale = scale;
+    [CATransaction commit];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window) {
+        self.displayLayer.contentsScale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
+    }
 }
 
 - (BOOL)acceptsFirstResponder {
@@ -96,10 +120,12 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 - (NSPoint)streamPointForEvent:(NSEvent *)event viewSize:(NSSize *)outViewSize {
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
     NSSize bounds = self.bounds.size;
-    CGFloat sw = (CGFloat)(self.streamWidth > 0 ? self.streamWidth : 540);
-    CGFloat sh = (CGFloat)(self.streamHeight > 0 ? self.streamHeight : 960);
+    CGFloat sw = (CGFloat)(self.streamWidth > 0 ? self.streamWidth : 864);
+    CGFloat sh = (CGFloat)(self.streamHeight > 0 ? self.streamHeight : 1920);
+    CGFloat rw = (CGFloat)(self.requestedWidth > 0 ? self.requestedWidth : sw);
+    CGFloat rh = (CGFloat)(self.requestedHeight > 0 ? self.requestedHeight : sh);
     if (outViewSize) {
-        *outViewSize = NSMakeSize(sw, sh);
+        *outViewSize = NSMakeSize(rw, rh);
     }
     if (bounds.width <= 0 || bounds.height <= 0) {
         return NSZeroPoint;
@@ -114,7 +140,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     CGFloat ny = 1.0 - ((loc.y - offY) / MAX(drawH, 1.0)); // macOS bottom-left -> Android top-left
     nx = MAX(0.0, MIN(1.0, nx));
     ny = MAX(0.0, MIN(1.0, ny));
-    return NSMakePoint(nx * sw, ny * sh);
+    return NSMakePoint(nx * rw, ny * rh);
 }
 
 - (void)sendTouchAction:(NSString *)action event:(NSEvent *)event {
@@ -146,6 +172,21 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     if (!self.pointerDown) return;
     self.pointerDown = NO;
     [self sendTouchAction:@"up" event:event];
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (!self.commandSink) return;
+    CGFloat dx = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaX / 36.0) : event.scrollingDeltaX;
+    CGFloat dy = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaY / 36.0) : event.scrollingDeltaY;
+    if (fabs(dx) < 0.01 && fabs(dy) < 0.01) return;
+    NSPoint pt = [self streamPointForEvent:event viewSize:NULL];
+    self.commandSink(@{
+        @"cmd": @"appcast_scroll",
+        @"delta_x": @(dx),
+        @"delta_y": @(dy),
+        @"x": @(pt.x),
+        @"y": @(pt.y)
+    });
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -907,15 +948,22 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 - (void)windowDidEndLiveResize:(NSNotification *)notification {
     if (notification.object == self.appcastWindow && self.appcastView) {
         NSSize sz = self.appcastView.bounds.size;
-        int w = (int)MAX(320, round(sz.width * 1.5));
-        int h = (int)MAX(480, round(sz.height * 1.5));
-        w = (w + 15) & ~15;
-        h = (h + 15) & ~15;
+        CGFloat scale = self.appcastWindow.backingScaleFactor > 0 ? self.appcastWindow.backingScaleFactor : 2.0;
+        double rawW = MAX(320.0, sz.width * scale);
+        double rawH = MAX(480.0, sz.height * scale);
+        double maxW = rawH > rawW ? 1080.0 : 1920.0;
+        double maxH = rawH > rawW ? 1920.0 : 1080.0;
+        double clamp = MIN(1.0, MIN(maxW / rawW, maxH / rawH));
+        int w = ((int)round(rawW * clamp) + 15) & ~15;
+        int h = ((int)round(rawH * clamp) + 15) & ~15;
+        int dpi = (int)MAX(200, MIN(420, round(180.0 * scale * clamp)));
+        self.appcastView.requestedWidth = w;
+        self.appcastView.requestedHeight = h;
         [self sendDaemonCommand:@{
             @"cmd": @"appcast_resize",
             @"width": @(w),
             @"height": @(h),
-            @"dpi": @(240)
+            @"dpi": @(dpi)
         }];
     }
 }
@@ -928,8 +976,15 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     self.appcastPackage = pkg;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-    CGFloat winW = MAX(340.0, MIN(520.0, (CGFloat)w * 0.75));
-    CGFloat winH = MAX(560.0, MIN(900.0, (CGFloat)h * 0.75)) + 36.0;
+    NSInteger reqW = w > 0 ? w : 864;
+    NSInteger reqH = h > 0 ? h : 1920;
+    NSRect vis = [NSScreen mainScreen].visibleFrame;
+    CGFloat maxVideoH = MAX(520.0, MIN(780.0, vis.size.height - 110.0));
+    CGFloat aspect = (CGFloat)reqW / (CGFloat)reqH;
+    CGFloat videoH = maxVideoH;
+    CGFloat videoW = round(videoH * aspect);
+    CGFloat winW = MAX(320.0, videoW);
+    CGFloat winH = videoH + 36.0;
     NSRect frame = NSMakeRect(0, 0, winW, winH);
     NSWindow *win = [[NSWindow alloc]
         initWithContentRect:frame
@@ -959,8 +1014,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     NSRect videoFrame = NSMakeRect(0, 0, frame.size.width, frame.size.height - 36.0);
     RelayAppCastView *videoView = [[RelayAppCastView alloc] initWithFrame:videoFrame];
     videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    videoView.streamWidth = w > 0 ? w : 540;
-    videoView.streamHeight = h > 0 ? h : 960;
+    videoView.requestedWidth = reqW;
+    videoView.requestedHeight = reqH;
+    videoView.streamWidth = reqW;
+    videoView.streamHeight = reqH;
     __weak typeof(self) weakSelf = self;
     videoView.commandSink = ^(NSDictionary *cmd) {
         [weakSelf sendDaemonCommand:cmd];
@@ -1303,9 +1360,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     [self sendDaemonCommand:@{
         @"cmd": @"start_appcast",
         @"package_name": pkg,
-        @"width": @(540),
-        @"height": @(960),
-        @"dpi": @(240)
+        @"width": @(864),
+        @"height": @(1920),
+        @"dpi": @(360)
     }];
 }
 

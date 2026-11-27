@@ -707,20 +707,32 @@ pub struct TouchTombstone {
     pub y: f32,
 }
 
-/// Build an AppCast UDP Touch/Input FlatBuffer frame matching `kiw.java:84-217`.
+/// Build an AppCast UDP Touch/Scroll Input FlatBuffer frame matching `kiw.java:84-217` & `kbb.java`.
+///
+/// Verified root table layout (`kbb.java` / `kiw.java`):
+/// - slot 0 (vtable 4): `version: u8 = 1`
+/// - slot 1 (vtable 6): `seq: i64` (strictly increasing per session)
+/// - slot 2 (vtable 8): `scroll_x: f32` (MUST be `0.0` for normal touch events!)
+/// - slot 3 (vtable 10): `scroll_y: f32` (MUST be `0.0` for normal touch events!)
+/// - slot 4 (vtable 12): `last_click_id: i64` (`0` when unused)
+/// - slot 5 (vtable 14): `pointers: vector<PointerStruct(36B)>`
+/// - slot 6 (vtable 16): `tombstones: vector<TombstoneStruct(16B)>`
+/// - slot 7 (vtable 18): `clicks: vector<ClickStruct(24B)>`
+/// - slot 8 (vtable 20): `scroll_pos_x: f32` (optional, default `-1.0`)
+/// - slot 9 (vtable 22): `scroll_pos_y: f32` (optional, default `-1.0`)
 pub fn build_touch_frame(
     seq: i64,
-    view_width: f32,
-    view_height: f32,
-    event_time_ms: i64,
+    scroll_x: f32,
+    scroll_y: f32,
+    last_click_id: i64,
     pointers: &[TouchPointer],
     tombstones: &[TouchTombstone],
-    hover: Option<(f32, f32)>,
+    scroll_pos: Option<(f32, f32)>,
 ) -> Vec<u8> {
     let mut fb = FbBuilder::new();
 
     // Vector of 36-byte pointer structs (field 5)
-    // Layout in memory (`kiw.java:128-138`):
+    // Layout in memory (`kiw.java:128-138`, `uis.java`):
     //   [0..4] stream_id: i32
     //   [4..8] pointer_id: i32
     //   [8..12] tool_type: i32
@@ -765,16 +777,16 @@ pub fn build_touch_frame(
     fb.start_table(10);
     fb.add_slot_u8(0, 1, 0); // version = 1
     fb.add_slot_i64(1, seq, 0);
-    fb.add_slot_f32(2, view_width, 0.0);
-    fb.add_slot_f32(3, view_height, 0.0);
-    fb.add_slot_i64(4, event_time_ms, 0);
+    fb.add_slot_f32(2, scroll_x, 0.0);
+    fb.add_slot_f32(3, scroll_y, 0.0);
+    fb.add_slot_i64(4, last_click_id, 0);
     fb.add_slot_offset(5, pointers_vec);
     fb.add_slot_offset(6, tombstones_vec);
     fb.add_slot_offset(7, clicks_vec);
-    if let Some((hx, hy)) = hover {
-        if hx >= 0.0 && hy >= 0.0 {
-            fb.add_slot_f32(8, hx, -1.0);
-            fb.add_slot_f32(9, hy, -1.0);
+    if let Some((sx, sy)) = scroll_pos {
+        if sx >= 0.0 && sy >= 0.0 {
+            fb.add_slot_f32(8, sx, -1.0);
+            fb.add_slot_f32(9, sy, -1.0);
         }
     }
     let root = fb.end_table();
@@ -1024,12 +1036,12 @@ mod tests {
             other => panic!("unexpected parsed event: {other:?}"),
         }
 
-        // Touch frame
+        // Touch frame (scroll_x=0, scroll_y=0 -> vtable slots 2 & 3 omitted so kbb does NOT treat as scroll)
         let touch = build_touch_frame(
             7,
-            540.0,
-            960.0,
-            123456,
+            0.0,
+            0.0,
+            0,
             &[TouchPointer {
                 stream_id: 1,
                 pointer_id: 0,
@@ -1046,5 +1058,7 @@ mod tests {
         );
         let root = fb_read_u32(&touch, 0).unwrap() as usize;
         assert_eq!(touch[fb_field_pos(&touch, root, 4).unwrap()], 1);
+        assert!(fb_field_pos(&touch, root, 8).is_none()); // scroll_x == 0
+        assert!(fb_field_pos(&touch, root, 10).is_none()); // scroll_y == 0
     }
 }
