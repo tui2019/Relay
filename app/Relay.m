@@ -12,15 +12,389 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static NSString *const kFileProviderDomainId = @"relay-android";
-static NSString *const kNotifCategoryDefault = @"RELAY_NOTIF";
-static NSString *const kNotifCategoryReply   = @"RELAY_NOTIF_REPLY";
-static NSString *const kActionDismiss        = @"ACTION_DISMISS";
-static NSString *const kActionReply          = @"ACTION_REPLY";
+static NSString *const kFileProviderDomainId   = @"relay-android";
+static NSString *const kNotifCategoryDefault   = @"RELAY_NOTIF";
+static NSString *const kNotifCategoryReply     = @"RELAY_NOTIF_REPLY";
+static NSString *const kActionDismiss          = @"ACTION_DISMISS";
+static NSString *const kActionReply            = @"ACTION_REPLY";
+static NSString *const kRecentAppsDefaultsKey  = @"RelayRecentMirrorPackages";
+static NSString *const kShowControlsDefaultsKey = @"RelayShowMirrorControls";
+static NSString *const kAppCastWinWDefaultsKey = @"RelayAppCastWindowWidth";
+static NSString *const kAppCastWinHDefaultsKey = @"RelayAppCastWindowHeight";
+
+static const CGFloat kDefaultStreamWinWidth  = 424.0;
+static const CGFloat kDefaultStreamWinHeight = 720.0;
+
+static const CGFloat kMacOS14WindowRadius = 10.0;
+static const CGFloat kHoverVideoRadius    = 24.0;
+static const CGFloat kHoverHeaderHeight   = 36.0;
+static const CGFloat kPopoverWidth        = 312.0;
+static const CGFloat kPopoverHeight       = 468.0;
 
 static NSString *fallbackMountPointPath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Android Phone"];
 }
+
+static NSString *relayDataDirPath(void) {
+    NSString *appSupport = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+    return [appSupport stringByAppendingPathComponent:@"Relay"];
+}
+
+static NSString *sanitizedIconFilenameForPackage(NSString *pkg) {
+    NSMutableString *out = [NSMutableString stringWithCapacity:pkg.length];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"];
+    for (NSUInteger i = 0; i < pkg.length; i++) {
+        unichar c = [pkg characterAtIndex:i];
+        if ([allowed characterIsMember:c]) {
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return out;
+}
+
+static NSString *cachedIconPathForPackage(NSString *pkg) {
+    NSString *safe = sanitizedIconFilenameForPackage(pkg);
+    if (safe.length == 0) return nil;
+    return [[[relayDataDirPath() stringByAppendingPathComponent:@"icons"]
+             stringByAppendingPathComponent:safe]
+            stringByAppendingPathExtension:@"png"];
+}
+
+// Deterministic squircle fallback icon while real PNG icons download from the phone
+static NSImage *fallbackAppIconForPackage(NSString *pkg, NSString *label, CGFloat size) {
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(size, size)];
+    [img lockFocus];
+    NSUInteger h = pkg.hash;
+    CGFloat hue = (CGFloat)(h % 360) / 360.0;
+    NSColor *topCol = [NSColor colorWithHue:hue saturation:0.62 brightness:0.86 alpha:1.0];
+    NSColor *botCol = [NSColor colorWithHue:fmod(hue + 0.04, 1.0) saturation:0.72 brightness:0.64 alpha:1.0];
+
+    NSRect rect = NSMakeRect(0, 0, size, size);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:size * 0.26 yRadius:size * 0.26];
+    NSGradient *grad = [[NSGradient alloc] initWithStartingColor:topCol endingColor:botCol];
+    [grad drawInBezierPath:path angle:-90.0];
+
+    NSString *letter = label.length > 0 ? [[label substringToIndex:1] uppercaseString] : @"?";
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:size * 0.46 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor]
+    };
+    NSSize ts = [letter sizeWithAttributes:attrs];
+    [letter drawAtPoint:NSMakePoint((size - ts.width) * 0.5, (size - ts.height) * 0.5) withAttributes:attrs];
+    [img unlockFocus];
+    return img;
+}
+
+static NSImage *roundedAppIconFromImage(NSImage *src, CGFloat size) {
+    if (!src) return nil;
+    NSImage *out = [[NSImage alloc] initWithSize:NSMakeSize(size, size)];
+    [out lockFocus];
+    [[NSGraphicsContext currentContext] setImageInterpolation:NSImageInterpolationHigh];
+    NSRect rect = NSMakeRect(0, 0, size, size);
+    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:size * 0.24 yRadius:size * 0.24];
+    [clip addClip];
+    [src drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [out unlockFocus];
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Native AppKit UI Building Blocks
+// ---------------------------------------------------------------------------
+
+// AirSync-Mac NonFocusableWindow: clicking detached floating pill buttons never steals focus from stream window
+@interface RelayNonFocusableWindow : NSWindow
+@end
+
+@implementation RelayNonFocusableWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+// Flipped container so vertical layouts & grid scroll views anchor naturally at top-left
+@interface RelayFlippedView : NSView
+@end
+
+@implementation RelayFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+// Invisible top-edge hover strip (reveals header when cursor touches top 10pt of stream window)
+@interface RelayHoverTriggerView : NSView
+@property (nonatomic, copy) void (^onMouseEnter)(void);
+@property (nonatomic, strong) NSTrackingArea *hoverArea;
+@end
+
+@implementation RelayHoverTriggerView
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverArea) {
+        [self removeTrackingArea:self.hoverArea];
+    }
+    self.hoverArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                  options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                    owner:self
+                                                 userInfo:nil];
+    [self addTrackingArea:self.hoverArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    if (self.onMouseEnter) self.onMouseEnter();
+}
+@end
+
+// Draggable transparent 36pt header bar (works seamlessly on macOS 14+ via performDragWithEvent:)
+@interface RelayDragHeaderView : NSView
+@property (nonatomic, copy) void (^onMouseExit)(void);
+@property (nonatomic, strong) NSTrackingArea *hoverArea;
+@end
+
+@implementation RelayDragHeaderView
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+
+- (void)mouseDown:(NSEvent *)event {
+    [self.window performWindowDragWithEvent:event];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverArea) {
+        [self removeTrackingArea:self.hoverArea];
+    }
+    self.hoverArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                  options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                    owner:self
+                                                 userInfo:nil];
+    [self addTrackingArea:self.hoverArea];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    if (self.onMouseExit) self.onMouseExit();
+}
+@end
+
+// Clean hoverable rounded button (no Aqua bezel, crisp hover tint & continuous corners)
+@interface RelayHoverButton : NSButton
+@property (nonatomic, assign) CGFloat cornerRadius;
+@property (nonatomic, strong) NSColor *normalBackground;
+@property (nonatomic, strong) NSColor *hoverBackground;
+@property (nonatomic, strong) NSColor *highlightBackground;
+@property (nonatomic, assign) BOOL forceHighlighted;
+@property (nonatomic, assign) BOOL isHovered;
+@property (nonatomic, strong) NSTrackingArea *hoverArea;
+@property (nonatomic, copy) void (^onClick)(void);
+- (void)configureIcon:(NSString *)sym
+            iconColor:(NSColor *)iconColor
+             iconSize:(CGFloat)iconSize
+                title:(NSString *)title
+           titleColor:(NSColor *)titleColor
+             fontSize:(CGFloat)fontSize
+               weight:(NSFontWeight)weight
+             centered:(BOOL)centered;
+@end
+
+@implementation RelayHoverButton
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.bordered = NO;
+        self.buttonType = NSButtonTypeMomentaryChange;
+        self.wantsLayer = YES;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        _cornerRadius = 7.0;
+        _normalBackground = [NSColor clearColor];
+        _hoverBackground = [NSColor.labelColor colorWithAlphaComponent:0.08];
+        _highlightBackground = [NSColor.controlAccentColor colorWithAlphaComponent:0.22];
+        self.target = self;
+        self.action = @selector(handleClick:);
+    }
+    return self;
+}
+
+- (void)configureIcon:(NSString *)sym
+            iconColor:(NSColor *)iconColor
+             iconSize:(CGFloat)iconSize
+                title:(NSString *)title
+           titleColor:(NSColor *)titleColor
+             fontSize:(CGFloat)fontSize
+               weight:(NSFontWeight)weight
+             centered:(BOOL)centered {
+    self.title = @"";
+    self.image = nil;
+    for (NSView *sv in [self.subviews copy]) {
+        [sv removeFromSuperview];
+    }
+
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    NSFont *font = [NSFont systemFontOfSize:fontSize weight:weight];
+    CGFloat gap = 6.0;
+
+    NSImageView *iv = nil;
+    CGFloat imgBox = 0.0;
+    if (sym.length > 0) {
+        imgBox = centered ? iconSize : 16.0;
+        iv = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title ?: @""];
+        img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:iconSize weight:weight]];
+        iv.image = img;
+        iv.imageScaling = NSImageScaleProportionallyDown;
+        iv.contentTintColor = iconColor ?: [NSColor labelColor];
+        [self addSubview:iv];
+    }
+
+    NSTextField *lbl = [NSTextField labelWithString:title ?: @""];
+    lbl.font = font;
+    lbl.textColor = titleColor ?: [NSColor labelColor];
+    lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    lbl.maximumNumberOfLines = 1;
+    [lbl sizeToFit];
+    [self addSubview:lbl];
+
+    // NSButton is flipped (y = 0 at TOP); sizeToFit includes AppKit's internal cell padding
+    CGFloat fitW = ceil(lbl.frame.size.width) + 2.0;
+    CGFloat fitH = ceil(lbl.frame.size.height);
+    CGFloat iy = floor((h - imgBox) * 0.5);
+    CGFloat ly = floor((h - fitH) * 0.5);
+
+    if (centered) {
+        CGFloat textW = fitW;
+        CGFloat totalW = (iv ? (imgBox + gap) : 0.0) + textW;
+        CGFloat maxTotal = MAX(20.0, w - 8.0);
+        if (totalW > maxTotal) {
+            textW = MAX(10.0, maxTotal - (iv ? (imgBox + gap) : 0.0));
+            totalW = maxTotal;
+        }
+        CGFloat startX = floor((w - totalW) * 0.5);
+        if (iv) {
+            iv.frame = NSMakeRect(startX, iy, imgBox, imgBox);
+            lbl.frame = NSMakeRect(startX + imgBox + gap, ly, textW, fitH);
+        } else {
+            lbl.frame = NSMakeRect(startX, ly, textW, fitH);
+        }
+    } else {
+        if (iv) {
+            iv.frame = NSMakeRect(8.0, iy, imgBox, imgBox);
+            lbl.frame = NSMakeRect(28.0, ly, MAX(20.0, w - 34.0), fitH);
+        } else {
+            lbl.frame = NSMakeRect(8.0, ly, MAX(20.0, w - 16.0), fitH);
+        }
+    }
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    return NSPointInRect(point, self.frame) ? self : nil;
+}
+
+- (void)handleClick:(id)sender {
+    (void)sender;
+    if (self.onClick) self.onClick();
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverArea) [self removeTrackingArea:self.hoverArea];
+    self.hoverArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                  options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                    owner:self
+                                                 userInfo:nil];
+    [self addTrackingArea:self.hoverArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    // Ensure sibling hover buttons in the same container never remain stuck highlighted
+    for (NSView *sib in self.superview.subviews) {
+        if (sib != self && [sib isKindOfClass:[RelayHoverButton class]]) {
+            RelayHoverButton *other = (RelayHoverButton *)sib;
+            if (other.isHovered) {
+                other.isHovered = NO;
+                [other refreshAppearance];
+            }
+        }
+    }
+    self.isHovered = YES;
+    [self refreshAppearance];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.isHovered = NO;
+    [self refreshAppearance];
+}
+
+- (void)setForceHighlighted:(BOOL)forceHighlighted {
+    _forceHighlighted = forceHighlighted;
+    [self refreshAppearance];
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self refreshAppearance];
+}
+
+- (void)refreshAppearance {
+    self.layer.cornerRadius = self.cornerRadius;
+    NSColor *bg = self.normalBackground ?: [NSColor clearColor];
+    if (self.forceHighlighted) {
+        bg = self.highlightBackground ?: bg;
+    } else if (self.isHovered && self.isEnabled) {
+        bg = self.hoverBackground ?: bg;
+    }
+    self.layer.backgroundColor = bg.CGColor;
+}
+
+@end
+
+// Clean app grid tile (36pt icon + 1-line truncated 10pt label, tight 7pt hover radius)
+@interface RelayAppTileButton : RelayHoverButton
+@property (nonatomic, copy) NSString *packageName;
+@property (nonatomic, copy) NSString *appLabel;
+@property (nonatomic, strong) NSImageView *iconView;
+@property (nonatomic, strong) NSTextField *nameField;
+@end
+
+@implementation RelayAppTileButton
+
+- (instancetype)initWithFrame:(NSRect)frameRect packageName:(NSString *)pkg label:(NSString *)label icon:(NSImage *)icon {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.title = @"";
+        self.cornerRadius = 7.0;
+        _packageName = [pkg copy];
+        _appLabel = [label copy];
+
+        CGFloat w = frameRect.size.width;
+        CGFloat iconSize = 36.0;
+        // NSButton is flipped (y = 0 at TOP): icon on TOP, app name cleanly UNDER icon!
+        _iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(floor((w - iconSize) * 0.5), 6.0, iconSize, iconSize)];
+        _iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        _iconView.image = icon;
+        [self addSubview:_iconView];
+
+        _nameField = [NSTextField labelWithString:label ?: pkg];
+        _nameField.frame = NSMakeRect(2.0, 6.0 + iconSize + 4.0, w - 4.0, 14.0);
+        _nameField.alignment = NSTextAlignmentCenter;
+        _nameField.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular];
+        _nameField.textColor = [NSColor.labelColor colorWithAlphaComponent:0.90];
+        _nameField.lineBreakMode = NSLineBreakByTruncatingTail;
+        _nameField.maximumNumberOfLines = 1;
+        [self addSubview:_nameField];
+
+        self.toolTip = label;
+    }
+    return self;
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    return NSPointInRect(point, self.frame) ? self : nil;
+}
+
+@end
 
 // ---------------------------------------------------------------------------
 // Hardware-Accelerated App Mirroring View (AVSampleBufferDisplayLayer + Input)
@@ -68,6 +442,9 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 @interface RelayAppCastView : NSView
 @property (nonatomic, strong) AVSampleBufferDisplayLayer *displayLayer;
 @property (nonatomic, copy) RelayCommandSink commandSink;
+@property (nonatomic, copy) void (^onToggleControlsShortcut)(void);
+@property (nonatomic, copy) void (^onCloseShortcut)(void);
+@property (nonatomic, copy) void (^onToastMessage)(NSString *msg);
 @property (nonatomic, assign) NSInteger requestedWidth;
 @property (nonatomic, assign) NSInteger requestedHeight;
 @property (nonatomic, assign) NSInteger streamWidth;
@@ -83,7 +460,9 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor blackColor].CGColor;
         _displayLayer = [AVSampleBufferDisplayLayer layer];
-        _displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        // ResizeAspectFill eliminates thin 1-8px letterbox bars caused by Android VirtualDisplay's
+        // 16px encoder alignment (`kan.java:100-104`) while keeping 1:1 square pixels edge-to-edge.
+        _displayLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
         _displayLayer.backgroundColor = [NSColor blackColor].CGColor;
         _displayLayer.frame = self.bounds;
         _displayLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
@@ -130,7 +509,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     if (bounds.width <= 0 || bounds.height <= 0) {
         return NSZeroPoint;
     }
-    CGFloat scale = MIN(bounds.width / sw, bounds.height / sh);
+    CGFloat scale = MAX(bounds.width / sw, bounds.height / sh);
     CGFloat drawW = sw * scale;
     CGFloat drawH = sh * scale;
     CGFloat offX = (bounds.width - drawW) * 0.5;
@@ -189,16 +568,43 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     });
 }
 
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
+        NSString *ch = event.charactersIgnoringModifiers.lowercaseString;
+        if ([ch isEqualToString:@"b"]) {
+            if (self.onToggleControlsShortcut) self.onToggleControlsShortcut();
+            return YES;
+        }
+        if ([ch isEqualToString:@"w"]) {
+            if (self.onCloseShortcut) self.onCloseShortcut();
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+
 - (void)keyDown:(NSEvent *)event {
-    if (!self.commandSink) return;
-    if ((event.modifierFlags & NSEventModifierFlagCommand) &&
-        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"v"]) {
-        NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (clip.length > 0) {
-            self.commandSink(@{@"cmd": @"appcast_clipboard", @"text": clip});
+    if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
+        NSString *ch = event.charactersIgnoringModifiers.lowercaseString;
+        if ([ch isEqualToString:@"b"]) {
+            if (self.onToggleControlsShortcut) self.onToggleControlsShortcut();
+            return;
+        }
+        if ([ch isEqualToString:@"w"]) {
+            if (self.onCloseShortcut) self.onCloseShortcut();
+            return;
+        }
+        if ([ch isEqualToString:@"v"] && self.commandSink) {
+            NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+            if (clip.length > 0) {
+                self.commandSink(@{@"cmd": @"appcast_clipboard", @"text": clip});
+                if (self.onToastMessage) self.onToastMessage(@"Clipboard sent");
+            }
+            return;
         }
         return;
     }
+    if (!self.commandSink) return;
     if (event.keyCode == 53) { // Escape -> Android Back
         self.commandSink(@{@"cmd": @"appcast_back"});
         return;
@@ -210,6 +616,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 }
 
 - (void)keyUp:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) return;
     if (!self.commandSink || event.keyCode == 53) return;
     int32_t kc = macKeyToAndroidKeycode(event);
     if (kc > 0) {
@@ -259,9 +666,161 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     return YES;
 }
 
-@interface RelayApp : NSObject <NSApplicationDelegate, UNUserNotificationCenterDelegate, WKNavigationDelegate, NSWindowDelegate>
+// ---------------------------------------------------------------------------
+// Detached Bottom Floating Pill Controller (AirSync-Mac Newer UI: Back + Clipboard)
+// ---------------------------------------------------------------------------
+
+@interface RelayFloatingPillController : NSObject
+@property (nonatomic, strong) RelayNonFocusableWindow *window;
+@property (nonatomic, assign) BOOL isDismissing;
+@property (nonatomic, copy) void (^onBack)(void);
+@property (nonatomic, copy) void (^onClipboard)(void);
+@end
+
+@implementation RelayFloatingPillController
+
+- (void)showRelativeToParent:(NSWindow *)parent {
+    if (!parent || self.isDismissing) return;
+    CGFloat w = 92.0;
+    CGFloat h = 36.0;
+    NSRect pf = parent.frame;
+    CGFloat x = pf.origin.x + (pf.size.width - w) * 0.5;
+    CGFloat startY = pf.origin.y - h * 0.5;
+    CGFloat endY = pf.origin.y - h - 10.0;
+
+    if (!self.window) {
+        RelayNonFocusableWindow *panel = [[RelayNonFocusableWindow alloc]
+            initWithContentRect:NSMakeRect(x, startY, w, h)
+                      styleMask:NSWindowStyleMaskBorderless
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.hasShadow = YES;
+        panel.level = NSFloatingWindowLevel;
+        panel.alphaValue = 0.0;
+
+        NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        container.wantsLayer = YES;
+        container.layer.backgroundColor = [NSColor clearColor].CGColor;
+
+        NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        bg.state = NSVisualEffectStateActive;
+        // Native macOS maskImage clips BOTH the WindowServer backdrop blur AND drop shadow
+        // cleanly to the pill silhouette with zero rectangular outer window frame!
+        NSImage *mask = [NSImage imageWithSize:NSMakeSize(w, h) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+            [[NSColor blackColor] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:dstRect xRadius:h * 0.5 yRadius:h * 0.5] fill];
+            return YES;
+        }];
+        bg.maskImage = mask;
+        bg.wantsLayer = YES;
+        bg.layer.cornerRadius = h * 0.5;
+        bg.layer.cornerCurve = kCACornerCurveContinuous;
+        bg.layer.masksToBounds = YES;
+        bg.layer.borderWidth = 0.75;
+        bg.layer.borderColor = [NSColor.whiteColor colorWithAlphaComponent:0.18].CGColor;
+        [container addSubview:bg];
+
+        __weak typeof(self) weakSelf = self;
+        RelayHoverButton *backBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(12, 4, 28, 28)];
+        backBtn.cornerRadius = 14.0;
+        backBtn.hoverBackground = [NSColor.labelColor colorWithAlphaComponent:0.15];
+        NSImage *backImg = [NSImage imageWithSystemSymbolName:@"arrowtriangle.left.fill" accessibilityDescription:@"Back"];
+        backImg = [backImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightSemibold]];
+        backBtn.image = backImg;
+        backBtn.contentTintColor = [NSColor labelColor];
+        backBtn.toolTip = @"Back (Esc)";
+        backBtn.onClick = ^{
+            if (weakSelf.onBack) weakSelf.onBack();
+        };
+        [bg addSubview:backBtn];
+
+        RelayHoverButton *clipBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(52, 4, 28, 28)];
+        clipBtn.cornerRadius = 14.0;
+        clipBtn.hoverBackground = [NSColor.labelColor colorWithAlphaComponent:0.15];
+        NSImage *clipImg = [NSImage imageWithSystemSymbolName:@"doc.on.clipboard.fill" accessibilityDescription:@"Send Clipboard"];
+        clipImg = [clipImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightSemibold]];
+        clipBtn.image = clipImg;
+        clipBtn.contentTintColor = [NSColor labelColor];
+        clipBtn.toolTip = @"Send Clipboard (⌘V)";
+        clipBtn.onClick = ^{
+            if (weakSelf.onClipboard) weakSelf.onClipboard();
+        };
+        [bg addSubview:clipBtn];
+
+        panel.contentView = container;
+        [panel invalidateShadow];
+        self.window = panel;
+        [parent addChildWindow:panel ordered:NSWindowAbove];
+
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.24;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [panel.animator setFrame:NSMakeRect(x, endY, w, h) display:YES];
+            panel.animator.alphaValue = 1.0;
+        } completionHandler:nil];
+    } else {
+        [self updatePositionForParent:parent];
+    }
+}
+
+- (void)updatePositionForParent:(NSWindow *)parent {
+    if (!self.window || !parent || self.isDismissing) return;
+    NSRect pf = parent.frame;
+    CGFloat w = self.window.frame.size.width;
+    CGFloat h = self.window.frame.size.height;
+    CGFloat x = pf.origin.x + (pf.size.width - w) * 0.5;
+    CGFloat y = pf.origin.y - h - 10.0;
+    [self.window setFrame:NSMakeRect(x, y, w, h) display:YES];
+}
+
+- (void)hideAnimated:(BOOL)animated {
+    RelayNonFocusableWindow *panel = self.window;
+    if (!panel) return;
+    NSWindow *parent = panel.parentWindow;
+    if (!animated || !parent || self.isDismissing) {
+        if (parent) [parent removeChildWindow:panel];
+        [panel orderOut:nil];
+        if (self.window == panel) self.window = nil;
+        self.isDismissing = NO;
+        return;
+    }
+
+    self.isDismissing = YES;
+    NSRect pf = parent.frame;
+    CGFloat w = panel.frame.size.width;
+    CGFloat h = panel.frame.size.height;
+    CGFloat x = pf.origin.x + (pf.size.width - w) * 0.5;
+    CGFloat targetY = pf.origin.y - h * 0.5;
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.18;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        [panel.animator setFrame:NSMakeRect(x, targetY, w, h) display:YES];
+        panel.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        [parent removeChildWindow:panel];
+        [panel orderOut:nil];
+        if (self.window == panel) self.window = nil;
+        self.isDismissing = NO;
+    }];
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// Main RelayApp Interface
+// ---------------------------------------------------------------------------
+
+@class RelayPopoverController;
+
+@interface RelayApp : NSObject <NSApplicationDelegate, UNUserNotificationCenterDelegate, WKNavigationDelegate, NSWindowDelegate, NSPopoverDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
-@property (nonatomic, strong) NSMenu *menu;
+@property (nonatomic, strong) NSPopover *statusPopover;
+@property (nonatomic, strong) RelayPopoverController *popoverVC;
 @property (nonatomic, strong) NSTask *daemonTask;
 @property (nonatomic, strong) NSFileHandle *daemonStdin;
 @property (nonatomic, strong) NSMutableData *stdoutBuffer;
@@ -272,15 +831,40 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) NSTimer *loginCookieTimer;
 @property (nonatomic, assign) BOOL loginFinished;
 
-// Native App Mirroring Window (VideoToolbox / AVSampleBufferDisplayLayer)
+// AirSync-Mac Newer Stream Window (macOS 14 10pt window radius + 24pt hover video inset + free resize)
 @property (nonatomic, strong) NSWindow *appcastWindow;
+@property (nonatomic, strong) NSVisualEffectView *appcastOuterShell;
+@property (nonatomic, strong) RelayDragHeaderView *appcastHeaderView;
+@property (nonatomic, strong) NSTextField *appcastHeaderTitle;
+@property (nonatomic, strong) RelayHoverTriggerView *appcastTopHoverStrip;
+@property (nonatomic, strong) NSView *appcastVideoClipView;
 @property (nonatomic, strong) RelayAppCastView *appcastView;
+@property (nonatomic, strong) NSView *appcastConnectingOverlay;
+@property (nonatomic, strong) NSImageView *appcastConnectingIcon;
+@property (nonatomic, strong) NSProgressIndicator *appcastConnectingSpinner;
+@property (nonatomic, strong) NSTextField *appcastControlsHint;
+@property (nonatomic, strong) NSTextField *appcastToastLabel;
+@property (nonatomic, strong) dispatch_block_t appcastToastCancelBlock;
+@property (nonatomic, strong) dispatch_block_t appcastResizeRevealBlock;
+@property (nonatomic, strong) RelayFloatingPillController *floatingPill;
+@property (nonatomic, assign) BOOL appcastHovering;
+@property (nonatomic, assign) BOOL appcastFirstFrameReceived;
+@property (nonatomic, assign) BOOL appcastResizing;
+@property (nonatomic, assign) BOOL appcastLiveResizeInProgress;
+@property (nonatomic, assign) NSInteger appcastResizePrevW;
+@property (nonatomic, assign) NSInteger appcastResizePrevH;
+@property (nonatomic, assign) BOOL appcastWindowActive;
+@property (nonatomic, assign) BOOL showMirrorControls;
+
 @property (nonatomic, assign) int appcastSockFd;
 @property (nonatomic, assign) BOOL appcastReaderActive;
 @property (nonatomic, copy) NSString *appcastPackage;
+@property (nonatomic, copy) NSString *appcastAppLabel;
 @property (nonatomic, strong) NSArray<NSDictionary *> *phoneApps;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSImage *> *appIconCache;
+@property (nonatomic, strong) NSMutableArray<NSString *> *recentPackages;
 
-// FileProvider & fallback mount state (NEVER queried synchronously on main thread!)
+// FileProvider & fallback mount state
 @property (nonatomic, strong) NSFileProviderDomain *fpDomain;
 @property (nonatomic, assign) BOOL fileProviderActive;
 @property (nonatomic, assign) BOOL fallbackMounted;
@@ -311,7 +895,936 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, assign) BOOL appcastActive;
 @property (nonatomic, strong) NSMutableSet<NSString *> *seenNotificationKeys;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *notifIdToKey;
+
+- (NSImage *)iconForPackage:(NSString *)pkg label:(NSString *)label size:(CGFloat)size;
+- (NSString *)labelForPackage:(NSString *)pkg;
+- (void)launchAppWithPackage:(NSString *)pkg label:(NSString *)label;
+- (void)onGoogleSignIn:(id)sender;
+- (void)onSyncCredentials:(id)sender;
+- (void)onGoogleSignOut:(id)sender;
+- (void)onStartHotspot:(id)sender;
+- (void)onStopHotspot:(id)sender;
+- (void)onConnectPhoneWifi:(id)sender;
+- (void)onRefreshStatus:(id)sender;
+- (void)onReconnect:(id)sender;
+- (void)onOpenFinderFiles:(id)sender;
+- (void)onImportKeybox:(id)sender;
+- (void)onClearKeybox:(id)sender;
+- (void)onTriggerAppcastSetup:(id)sender;
+- (void)onRefreshAppList:(id)sender;
+- (void)onStopAppcast:(id)sender;
+- (void)onQuit:(id)sender;
 @end
+
+// ---------------------------------------------------------------------------
+// Unified Minimalistic Status Bar Popover Controller (Pure AppKit)
+// ---------------------------------------------------------------------------
+
+@interface RelayPopoverController : NSViewController <NSTextFieldDelegate>
+@property (nonatomic, weak) RelayApp *app;
+@property (nonatomic, assign) BOOL showingSettings;
+@property (nonatomic, copy) NSString *searchQuery;
+
+// Root containers
+@property (nonatomic, strong) NSView *signedOutContainer;
+@property (nonatomic, strong) NSView *mainContainer;
+@property (nonatomic, strong) NSView *settingsContainer;
+
+// Main header & quick actions
+@property (nonatomic, strong) NSView *statusDot;
+@property (nonatomic, strong) NSTextField *deviceTitleField;
+@property (nonatomic, strong) NSTextField *connectionSubField;
+@property (nonatomic, strong) NSView *quickActionsContainer;
+
+// Apps area
+@property (nonatomic, strong) NSView *appsLoadedArea;
+@property (nonatomic, strong) NSView *appsPlaceholderArea;
+@property (nonatomic, strong) NSTextField *searchField;
+@property (nonatomic, strong) RelayHoverButton *clearSearchBtn;
+@property (nonatomic, strong) NSScrollView *gridScrollView;
+@property (nonatomic, strong) RelayFlippedView *gridDocView;
+@property (nonatomic, strong) NSMutableArray<RelayAppTileButton *> *visibleTiles;
+@property (nonatomic, strong) NSArray<NSDictionary *> *filteredApps;
+
+// Placeholder widgets
+@property (nonatomic, strong) NSProgressIndicator *loadingSpinner;
+@property (nonatomic, strong) NSImageView *placeholderIcon;
+@property (nonatomic, strong) NSTextField *placeholderLabel;
+@property (nonatomic, strong) NSButton *importKeyboxCta;
+
+// Settings scroll view
+@property (nonatomic, strong) NSScrollView *settingsScrollView;
+@property (nonatomic, strong) RelayFlippedView *settingsDocView;
+
+- (instancetype)initWithApp:(RelayApp *)app;
+- (void)reloadAll;
+- (void)reloadGridOnly;
+- (void)updateIconForPackage:(NSString *)pkg;
+- (void)focusSearchIfReady;
+@end
+
+@implementation RelayPopoverController
+
+- (instancetype)initWithApp:(RelayApp *)app {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _app = app;
+        _searchQuery = @"";
+        _visibleTiles = [NSMutableArray array];
+        _filteredApps = @[];
+    }
+    return self;
+}
+
+- (void)loadView {
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kPopoverHeight)];
+    self.view = root;
+
+    [self buildSignedOutView];
+    [self buildMainView];
+    [self buildSettingsView];
+
+    [root addSubview:self.signedOutContainer];
+    [root addSubview:self.mainContainer];
+    [root addSubview:self.settingsContainer];
+
+    [self reloadAll];
+}
+
+- (NSView *)makeDividerAtY:(CGFloat)y width:(CGFloat)w {
+    NSView *line = [[NSView alloc] initWithFrame:NSMakeRect(0, y, w, 1.0)];
+    line.wantsLayer = YES;
+    line.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.45].CGColor;
+    return line;
+}
+
+- (void)buildSignedOutView {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, 168.0)];
+    self.signedOutContainer = v;
+
+    NSTextField *title = [NSTextField labelWithString:@"Relay"];
+    title.frame = NSMakeRect(16, 128, kPopoverWidth - 32, 20);
+    title.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    [v addSubview:title];
+
+    NSTextField *sub = [NSTextField labelWithString:@"Sign in with Google to connect your Android phone."];
+    sub.frame = NSMakeRect(16, 94, kPopoverWidth - 32, 30);
+    sub.font = [NSFont systemFontOfSize:11.5];
+    sub.textColor = [NSColor secondaryLabelColor];
+    sub.lineBreakMode = NSLineBreakByWordWrapping;
+    sub.maximumNumberOfLines = 2;
+    [v addSubview:sub];
+
+    NSButton *signIn = [NSButton buttonWithTitle:@"Sign in with Google…" target:self action:@selector(tapSignIn:)];
+    signIn.bezelStyle = NSBezelStyleRounded;
+    signIn.keyEquivalent = @"\r";
+    signIn.frame = NSMakeRect(16, 50, kPopoverWidth - 32, 30);
+    [v addSubview:signIn];
+
+    [v addSubview:[self makeDividerAtY:34 width:kPopoverWidth]];
+
+    RelayHoverButton *quit = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(kPopoverWidth - 72, 5, 64, 24)];
+    quit.cornerRadius = 6.0;
+    [quit configureIcon:@"power"
+              iconColor:[NSColor secondaryLabelColor]
+               iconSize:11.0
+                  title:@"Quit"
+             titleColor:[NSColor secondaryLabelColor]
+               fontSize:11.5
+                 weight:NSFontWeightRegular
+               centered:YES];
+    __weak typeof(self) weakSelf = self;
+    quit.onClick = ^{ [weakSelf.app onQuit:nil]; };
+    [v addSubview:quit];
+}
+
+- (void)buildMainView {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kPopoverHeight)];
+    self.mainContainer = v;
+
+    // 1. Header (top 44pt -> y = 424..468)
+    self.statusDot = [[NSView alloc] initWithFrame:NSMakeRect(14, kPopoverHeight - 25, 7, 7)];
+    self.statusDot.wantsLayer = YES;
+    self.statusDot.layer.cornerRadius = 3.5;
+    [v addSubview:self.statusDot];
+
+    self.deviceTitleField = [NSTextField labelWithString:@"Android Phone"];
+    self.deviceTitleField.frame = NSMakeRect(28, kPopoverHeight - 26, kPopoverWidth - 72, 16);
+    self.deviceTitleField.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    self.deviceTitleField.lineBreakMode = NSLineBreakByTruncatingTail;
+    [v addSubview:self.deviceTitleField];
+
+    self.connectionSubField = [NSTextField labelWithString:@"Searching…"];
+    self.connectionSubField.frame = NSMakeRect(28, kPopoverHeight - 40, kPopoverWidth - 72, 13);
+    self.connectionSubField.font = [NSFont systemFontOfSize:10.5];
+    self.connectionSubField.textColor = [NSColor secondaryLabelColor];
+    self.connectionSubField.lineBreakMode = NSLineBreakByTruncatingTail;
+    [v addSubview:self.connectionSubField];
+
+    __weak typeof(self) weakSelf = self;
+    RelayHoverButton *refreshBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(kPopoverWidth - 36, kPopoverHeight - 35, 24, 24)];
+    refreshBtn.cornerRadius = 6.0;
+    refreshBtn.normalBackground = [NSColor.labelColor colorWithAlphaComponent:0.055];
+    refreshBtn.hoverBackground = [NSColor.labelColor colorWithAlphaComponent:0.12];
+    NSImage *refImg = [NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:@"Refresh Status"];
+    refImg = [refImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium]];
+    refreshBtn.image = refImg;
+    refreshBtn.contentTintColor = [NSColor secondaryLabelColor];
+    refreshBtn.toolTip = @"Refresh Status";
+    refreshBtn.onClick = ^{ [weakSelf.app onRefreshStatus:nil]; };
+    [refreshBtn refreshAppearance];
+    [v addSubview:refreshBtn];
+
+    // 2. Quick Actions Row (compact left-aligned pills, 28pt tall — never stretched awkwardly!)
+    self.quickActionsContainer = [[NSView alloc] initWithFrame:NSMakeRect(12, kPopoverHeight - 82, kPopoverWidth - 24, 28)];
+    [v addSubview:self.quickActionsContainer];
+
+    // Divider below quick actions (y = 374)
+    CGFloat contentTopY = kPopoverHeight - 92.0;
+    [v addSubview:[self makeDividerAtY:contentTopY width:kPopoverWidth]];
+
+    // 3a. Loaded Apps Area (y = 34..374)
+    CGFloat footerH = 34.0;
+    CGFloat appsH = contentTopY - footerH;
+    self.appsLoadedArea = [[NSView alloc] initWithFrame:NSMakeRect(0, footerH, kPopoverWidth, appsH)];
+    [v addSubview:self.appsLoadedArea];
+
+    // Search bar box (tight 7pt radius, top of appsLoadedArea)
+    NSView *searchBox = [[NSView alloc] initWithFrame:NSMakeRect(12, appsH - 36, kPopoverWidth - 24, 27)];
+    searchBox.wantsLayer = YES;
+    searchBox.layer.cornerRadius = 7.0;
+    searchBox.layer.cornerCurve = kCACornerCurveContinuous;
+    searchBox.layer.backgroundColor = [NSColor.labelColor colorWithAlphaComponent:0.065].CGColor;
+    [self.appsLoadedArea addSubview:searchBox];
+
+    NSImageView *mag = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 6.5, 13, 13)];
+    NSImage *magImg = [NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:@"Search"];
+    magImg = [magImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium]];
+    mag.image = magImg;
+    mag.contentTintColor = [NSColor secondaryLabelColor];
+    [searchBox addSubview:mag];
+
+    self.searchField = [[NSTextField alloc] initWithFrame:NSMakeRect(25, 4, searchBox.bounds.size.width - 48, 18)];
+    self.searchField.bordered = NO;
+    self.searchField.drawsBackground = NO;
+    self.searchField.focusRingType = NSFocusRingTypeNone;
+    self.searchField.font = [NSFont systemFontOfSize:12.0];
+    self.searchField.placeholderString = @"Search apps";
+    self.searchField.delegate = self;
+    [searchBox addSubview:self.searchField];
+
+    self.clearSearchBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(searchBox.bounds.size.width - 22, 4.5, 18, 18)];
+    self.clearSearchBtn.cornerRadius = 9.0;
+    NSImage *clrImg = [NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"Clear"];
+    clrImg = [clrImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular]];
+    self.clearSearchBtn.image = clrImg;
+    self.clearSearchBtn.contentTintColor = [NSColor secondaryLabelColor];
+    self.clearSearchBtn.hidden = YES;
+    self.clearSearchBtn.onClick = ^{
+        weakSelf.searchField.stringValue = @"";
+        weakSelf.searchQuery = @"";
+        weakSelf.clearSearchBtn.hidden = YES;
+        [weakSelf reloadGridOnly];
+    };
+    [searchBox addSubview:self.clearSearchBtn];
+
+    // Grid ScrollView
+    self.gridScrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, appsH - 42)];
+    self.gridScrollView.drawsBackground = NO;
+    self.gridScrollView.hasVerticalScroller = YES;
+    self.gridScrollView.autohidesScrollers = YES;
+    self.gridScrollView.borderType = NSNoBorder;
+    self.gridDocView = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, appsH - 42)];
+    self.gridScrollView.documentView = self.gridDocView;
+    self.gridScrollView.contentView.postsBoundsChangedNotifications = YES;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onGridScrollBoundsChanged:)
+                                                 name:NSViewBoundsDidChangeNotification
+                                               object:self.gridScrollView.contentView];
+    [self.appsLoadedArea addSubview:self.gridScrollView];
+
+    // 3b. Loading / Disconnected Placeholder Area (clean quiet state — NEVER flashes "Enable App Mirroring"!)
+    self.appsPlaceholderArea = [[NSView alloc] initWithFrame:NSMakeRect(0, footerH, kPopoverWidth, appsH)];
+    [v addSubview:self.appsPlaceholderArea];
+
+    self.loadingSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect((kPopoverWidth - 18) * 0.5, appsH * 0.5 + 8, 18, 18)];
+    self.loadingSpinner.style = NSProgressIndicatorStyleSpinning;
+    self.loadingSpinner.controlSize = NSControlSizeSmall;
+    [self.appsPlaceholderArea addSubview:self.loadingSpinner];
+
+    self.placeholderIcon = [[NSImageView alloc] initWithFrame:NSMakeRect((kPopoverWidth - 26) * 0.5, appsH * 0.5 + 6, 26, 26)];
+    NSImage *slashImg = [NSImage imageWithSystemSymbolName:@"iphone.slash" accessibilityDescription:@"Disconnected"];
+    slashImg = [slashImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:20 weight:NSFontWeightLight]];
+    self.placeholderIcon.image = slashImg;
+    self.placeholderIcon.contentTintColor = [NSColor.secondaryLabelColor colorWithAlphaComponent:0.75];
+    [self.appsPlaceholderArea addSubview:self.placeholderIcon];
+
+    self.placeholderLabel = [NSTextField labelWithString:@"Loading apps…"];
+    self.placeholderLabel.frame = NSMakeRect(20, appsH * 0.5 - 20, kPopoverWidth - 40, 18);
+    self.placeholderLabel.alignment = NSTextAlignmentCenter;
+    self.placeholderLabel.font = [NSFont systemFontOfSize:11.5];
+    self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
+    [self.appsPlaceholderArea addSubview:self.placeholderLabel];
+
+    self.importKeyboxCta = [NSButton buttonWithTitle:@"Import keybox.xml…" target:self action:@selector(tapImportKeybox:)];
+    self.importKeyboxCta.bezelStyle = NSBezelStyleRounded;
+    self.importKeyboxCta.controlSize = NSControlSizeSmall;
+    self.importKeyboxCta.frame = NSMakeRect((kPopoverWidth - 150) * 0.5, appsH * 0.5 - 52, 150, 24);
+    self.importKeyboxCta.hidden = YES;
+    [self.appsPlaceholderArea addSubview:self.importKeyboxCta];
+
+    // 4. Footer (y = 0..34)
+    [v addSubview:[self makeDividerAtY:footerH - 1.0 width:kPopoverWidth]];
+
+    RelayHoverButton *settingsBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(6, 5, 88, 24)];
+    settingsBtn.cornerRadius = 6.0;
+    [settingsBtn configureIcon:@"gearshape"
+                     iconColor:[NSColor secondaryLabelColor]
+                      iconSize:11.5
+                         title:@"Settings"
+                    titleColor:[NSColor secondaryLabelColor]
+                      fontSize:11.5
+                        weight:NSFontWeightRegular
+                      centered:NO];
+    settingsBtn.onClick = ^{
+        weakSelf.showingSettings = YES;
+        [weakSelf reloadAll];
+    };
+    [v addSubview:settingsBtn];
+
+    RelayHoverButton *quitBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(kPopoverWidth - 72, 5, 64, 24)];
+    quitBtn.cornerRadius = 6.0;
+    [quitBtn configureIcon:@"power"
+                 iconColor:[NSColor secondaryLabelColor]
+                  iconSize:11.0
+                     title:@"Quit"
+                titleColor:[NSColor secondaryLabelColor]
+                  fontSize:11.5
+                    weight:NSFontWeightRegular
+                  centered:YES];
+    quitBtn.onClick = ^{ [weakSelf.app onQuit:nil]; };
+    [v addSubview:quitBtn];
+}
+
+- (void)buildSettingsView {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kPopoverHeight)];
+    self.settingsContainer = v;
+
+    __weak typeof(self) weakSelf = self;
+    RelayHoverButton *backBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(8, kPopoverHeight - 31, 64, 24)];
+    backBtn.cornerRadius = 6.0;
+    [backBtn configureIcon:@"chevron.left"
+                 iconColor:[NSColor labelColor]
+                  iconSize:11.0
+                     title:@"Back"
+                titleColor:[NSColor labelColor]
+                  fontSize:12.0
+                    weight:NSFontWeightMedium
+                  centered:YES];
+    backBtn.onClick = ^{
+        weakSelf.showingSettings = NO;
+        [weakSelf reloadAll];
+    };
+    [v addSubview:backBtn];
+
+    NSTextField *hdr = [NSTextField labelWithString:@"Settings"];
+    hdr.frame = NSMakeRect(80, kPopoverHeight - 28, kPopoverWidth - 160, 18);
+    hdr.alignment = NSTextAlignmentCenter;
+    hdr.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    hdr.textColor = [NSColor secondaryLabelColor];
+    [v addSubview:hdr];
+
+    CGFloat topY = kPopoverHeight - 38.0;
+    CGFloat footerH = 34.0;
+    [v addSubview:[self makeDividerAtY:topY width:kPopoverWidth]];
+
+    self.settingsScrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, footerH, kPopoverWidth, topY - footerH)];
+    self.settingsScrollView.drawsBackground = NO;
+    self.settingsScrollView.hasVerticalScroller = YES;
+    self.settingsScrollView.autohidesScrollers = YES;
+    self.settingsScrollView.borderType = NSNoBorder;
+    self.settingsDocView = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, topY - footerH)];
+    self.settingsScrollView.documentView = self.settingsDocView;
+    [v addSubview:self.settingsScrollView];
+
+    [v addSubview:[self makeDividerAtY:footerH - 1.0 width:kPopoverWidth]];
+
+    RelayHoverButton *quitBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(kPopoverWidth - 102, 5, 94, 24)];
+    quitBtn.cornerRadius = 6.0;
+    [quitBtn configureIcon:@"power"
+                 iconColor:[NSColor secondaryLabelColor]
+                  iconSize:11.0
+                     title:@"Quit Relay"
+                titleColor:[NSColor secondaryLabelColor]
+                  fontSize:11.5
+                    weight:NSFontWeightRegular
+                  centered:YES];
+    quitBtn.onClick = ^{ [weakSelf.app onQuit:nil]; };
+    [v addSubview:quitBtn];
+}
+
+- (void)tapSignIn:(id)sender {
+    [self.app.statusPopover performClose:nil];
+    [self.app onGoogleSignIn:sender];
+}
+
+- (void)tapImportKeybox:(id)sender {
+    [self.app.statusPopover performClose:nil];
+    [self.app onImportKeybox:sender];
+}
+
+- (RelayHoverButton *)makeQuickActionButtonWithIcon:(NSString *)sym
+                                              title:(NSString *)title
+                                             active:(BOOL)active
+                                         activeTint:(NSColor *)tint
+                                            enabled:(BOOL)enabled
+                                              width:(CGFloat)width
+                                             action:(void (^)(void))action {
+    RelayHoverButton *btn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, width, 28)];
+    btn.cornerRadius = 7.0;
+    btn.enabled = enabled;
+    NSColor *fg;
+    if (active) {
+        btn.normalBackground = [tint colorWithAlphaComponent:0.86];
+        btn.hoverBackground = [tint colorWithAlphaComponent:0.96];
+        fg = [NSColor whiteColor];
+    } else {
+        btn.normalBackground = [NSColor.labelColor colorWithAlphaComponent:0.068];
+        btn.hoverBackground = [NSColor.labelColor colorWithAlphaComponent:0.13];
+        fg = enabled ? [NSColor.labelColor colorWithAlphaComponent:0.90] : [NSColor tertiaryLabelColor];
+    }
+    [btn configureIcon:sym
+             iconColor:fg
+              iconSize:11.5
+                 title:title
+            titleColor:fg
+              fontSize:11.5
+                weight:NSFontWeightMedium
+              centered:YES];
+    btn.onClick = action;
+    [btn refreshAppearance];
+    return btn;
+}
+
+- (CGFloat)idealPillWidthForTitle:(NSString *)title {
+    NSTextField *tmp = [NSTextField labelWithString:title ?: @""];
+    tmp.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    [tmp sizeToFit];
+    CGFloat textW = ceil(tmp.frame.size.width) + 2.0;
+    return MAX(78.0, MIN(136.0, 12.0 + 13.0 + 6.0 + textW + 12.0));
+}
+
+- (void)reloadAll {
+    if (!self.isViewLoaded) return;
+    RelayApp *a = self.app;
+    BOOL needsSignIn = (!a.signedIn && a.credentialCount == 0);
+
+    if (needsSignIn) {
+        self.signedOutContainer.hidden = NO;
+        self.mainContainer.hidden = YES;
+        self.settingsContainer.hidden = YES;
+        self.preferredContentSize = NSMakeSize(kPopoverWidth, 168.0);
+        if (a.statusPopover.isShown) {
+            a.statusPopover.contentSize = NSMakeSize(kPopoverWidth, 168.0);
+        }
+        return;
+    }
+
+    self.preferredContentSize = NSMakeSize(kPopoverWidth, kPopoverHeight);
+    if (a.statusPopover.isShown) {
+        a.statusPopover.contentSize = NSMakeSize(kPopoverWidth, kPopoverHeight);
+    }
+
+    self.signedOutContainer.hidden = YES;
+    self.mainContainer.hidden = self.showingSettings;
+    self.settingsContainer.hidden = !self.showingSettings;
+
+    if (self.showingSettings) {
+        [self rebuildSettingsContent];
+        return;
+    }
+
+    // Header status
+    BOOL connected = a.deviceLinkConnected || a.hotspotActive;
+    self.statusDot.layer.backgroundColor = (connected ? [NSColor systemGreenColor] : (a.bleNearby ? [NSColor systemOrangeColor] : [NSColor tertiaryLabelColor])).CGColor;
+    self.deviceTitleField.stringValue = a.deviceName.length > 0 ? a.deviceName : @"Android Phone";
+
+    NSString *sub = @"Searching for phone…";
+    if (a.busyAction.length > 0) {
+        sub = a.busyAction;
+    } else if (a.hotspotActive) {
+        sub = @"Instant Hotspot";
+    } else if (a.deviceLinkConnected) {
+        sub = @"Wi-Fi LAN";
+    } else if (a.bleNearby) {
+        sub = @"Nearby (Bluetooth LE)";
+    }
+    self.connectionSubField.stringValue = sub;
+
+    // Quick Action Row (compact natural-width pills laid out cleanly left-to-right)
+    for (NSView *sv in [self.quickActionsContainer.subviews copy]) {
+        [sv removeFromSuperview];
+    }
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<NSDictionary *> *specs = [NSMutableArray array];
+    BOOL filesEnabled = a.fileProviderActive || a.fallbackMounted || a.deviceLinkConnected;
+    [specs addObject:@{
+        @"icon": @"folder.fill",
+        @"title": @"Files",
+        @"active": @NO,
+        @"tint": [NSColor controlAccentColor],
+        @"enabled": @(filesEnabled),
+        @"action": ^{
+            [weakSelf.app.statusPopover performClose:nil];
+            [weakSelf.app onOpenFinderFiles:nil];
+        }
+    }];
+
+    if (a.hotspotActive || a.hotspotAvailable) {
+        BOOL active = a.hotspotActive;
+        [specs addObject:@{
+            @"icon": @"personalhotspot",
+            @"title": active ? @"Hotspot On" : @"Hotspot",
+            @"active": @(active),
+            @"tint": [NSColor systemGreenColor],
+            @"enabled": @(a.busyAction.length == 0),
+            @"action": ^{
+                if (active) {
+                    [weakSelf.app onStopHotspot:nil];
+                } else {
+                    [weakSelf.app onStartHotspot:nil];
+                }
+            }
+        }];
+    }
+
+    if (a.wifiShareAvailable && a.wifiShareSsid.length > 0) {
+        [specs addObject:@{
+            @"icon": @"wifi",
+            @"title": a.wifiShareSsid,
+            @"active": @NO,
+            @"tint": [NSColor controlAccentColor],
+            @"enabled": @(a.busyAction.length == 0),
+            @"action": ^{
+                [weakSelf.app onConnectPhoneWifi:nil];
+            }
+        }];
+    }
+
+    if (a.appcastActive || a.appcastWindow != nil) {
+        [specs addObject:@{
+            @"icon": @"stop.fill",
+            @"title": @"Stop",
+            @"active": @YES,
+            @"tint": [NSColor systemRedColor],
+            @"enabled": @YES,
+            @"action": ^{
+                [weakSelf.app onStopAppcast:nil];
+            }
+        }];
+    }
+
+    CGFloat availW = self.quickActionsContainer.bounds.size.width;
+    CGFloat gap = 6.0;
+    CGFloat totalIdeal = 0.0;
+    NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:specs.count];
+    for (NSDictionary *sp in specs) {
+        CGFloat iw = [self idealPillWidthForTitle:sp[@"title"]];
+        [widths addObject:@(iw)];
+        totalIdeal += iw;
+    }
+    CGFloat totalGaps = specs.count > 1 ? gap * (CGFloat)(specs.count - 1) : 0.0;
+    CGFloat scaleDown = (totalIdeal + totalGaps > availW && totalIdeal > 0) ? ((availW - totalGaps) / totalIdeal) : 1.0;
+
+    CGFloat curX = 0.0;
+    for (NSUInteger i = 0; i < specs.count; i++) {
+        NSDictionary *sp = specs[i];
+        CGFloat pw = floor([widths[i] doubleValue] * scaleDown);
+        RelayHoverButton *btn = [self makeQuickActionButtonWithIcon:sp[@"icon"]
+                                                              title:sp[@"title"]
+                                                             active:[sp[@"active"] boolValue]
+                                                         activeTint:sp[@"tint"]
+                                                            enabled:[sp[@"enabled"] boolValue]
+                                                              width:pw
+                                                             action:sp[@"action"]];
+        btn.frame = NSMakeRect(curX, 0, pw, 28);
+        [self.quickActionsContainer addSubview:btn];
+        curX += pw + gap;
+    }
+
+    // Apps Section: ONLY show once appcastAvailable && phoneApps.count > 0!
+    // NEVER flash "Enable App Mirroring on Phone..." during initial load!
+    if (a.appcastAvailable && a.phoneApps.count > 0) {
+        self.appsLoadedArea.hidden = NO;
+        self.appsPlaceholderArea.hidden = YES;
+        [self.loadingSpinner stopAnimation:nil];
+        [self reloadGridOnly];
+    } else {
+        self.appsLoadedArea.hidden = YES;
+        self.appsPlaceholderArea.hidden = NO;
+        if (a.deviceLinkConnected && a.keyboxLoaded) {
+            self.loadingSpinner.hidden = NO;
+            [self.loadingSpinner startAnimation:nil];
+            self.placeholderIcon.hidden = YES;
+            self.placeholderLabel.stringValue = @"Loading apps…";
+            self.importKeyboxCta.hidden = YES;
+        } else if (a.deviceLinkConnected && !a.keyboxLoaded) {
+            self.loadingSpinner.hidden = YES;
+            [self.loadingSpinner stopAnimation:nil];
+            self.placeholderIcon.hidden = YES;
+            self.placeholderLabel.stringValue = @"Import keybox.xml to mirror apps";
+            self.importKeyboxCta.hidden = NO;
+        } else {
+            self.loadingSpinner.hidden = YES;
+            [self.loadingSpinner stopAnimation:nil];
+            self.placeholderIcon.hidden = NO;
+            self.placeholderLabel.stringValue = [NSString stringWithFormat:@"Searching for %@…", a.deviceName ?: @"phone"];
+            self.importKeyboxCta.hidden = YES;
+        }
+    }
+}
+
+- (void)reloadGridOnly {
+    if (!self.isViewLoaded || self.appsLoadedArea.hidden) return;
+    RelayApp *a = self.app;
+
+    for (NSView *sv in [self.gridDocView.subviews copy]) {
+        [sv removeFromSuperview];
+    }
+    [self.visibleTiles removeAllObjects];
+
+    NSString *trimmed = [self.searchQuery stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *lower = trimmed.lowercaseString;
+
+    NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+    for (NSDictionary *entry in a.phoneApps) {
+        NSString *pkg = entry[@"package_name"] ?: @"";
+        NSString *label = entry[@"label"] ?: pkg;
+        if (pkg.length == 0) continue;
+        if (lower.length == 0 ||
+            [label.lowercaseString containsString:lower] ||
+            [pkg.lowercaseString containsString:lower]) {
+            [matches addObject:entry];
+        }
+    }
+
+    if (lower.length > 0) {
+        [matches sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+            NSString *lx = [(x[@"label"] ?: @"") lowercaseString];
+            NSString *ly = [(y[@"label"] ?: @"") lowercaseString];
+            BOOL px = [lx hasPrefix:lower];
+            BOOL py = [ly hasPrefix:lower];
+            if (px != py) return px ? NSOrderedAscending : NSOrderedDescending;
+            return [lx localizedCaseInsensitiveCompare:ly];
+        }];
+    }
+    self.filteredApps = matches;
+
+    CGFloat padX = 10.0;
+    CGFloat colGap = 6.0;
+    CGFloat rowGap = 6.0;
+    NSInteger cols = 4;
+    CGFloat tileW = floor((kPopoverWidth - padX * 2.0 - colGap * (cols - 1)) / cols);
+    CGFloat tileH = 66.0;
+    CGFloat y = 4.0;
+
+    __weak typeof(self) weakSelf = self;
+
+    // Recent row (only when search is empty and at least 1 recent app matches installed phoneApps)
+    if (lower.length == 0 && a.recentPackages.count > 0) {
+        NSMutableArray<NSDictionary *> *recentEntries = [NSMutableArray array];
+        for (NSString *rpkg in a.recentPackages) {
+            for (NSDictionary *entry in a.phoneApps) {
+                if ([entry[@"package_name"] isEqualToString:rpkg]) {
+                    [recentEntries addObject:entry];
+                    break;
+                }
+            }
+            if (recentEntries.count >= 4) break;
+        }
+        if (recentEntries.count > 0) {
+            for (NSUInteger i = 0; i < recentEntries.count; i++) {
+                NSDictionary *entry = recentEntries[i];
+                NSString *pkg = entry[@"package_name"] ?: @"";
+                NSString *label = entry[@"label"] ?: pkg;
+                CGFloat x = padX + (CGFloat)i * (tileW + colGap);
+                NSImage *icon = [a iconForPackage:pkg label:label size:36.0];
+                RelayAppTileButton *tile = [[RelayAppTileButton alloc] initWithFrame:NSMakeRect(x, y, tileW, tileH)
+                                                                         packageName:pkg
+                                                                               label:label
+                                                                                icon:icon];
+                tile.onClick = ^{
+                    [weakSelf.app.statusPopover performClose:nil];
+                    [weakSelf.app launchAppWithPackage:pkg label:label];
+                };
+                [self.gridDocView addSubview:tile];
+                [self.visibleTiles addObject:tile];
+            }
+            y += tileH + 8.0;
+
+            NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(12, y, kPopoverWidth - 24, 1.0)];
+            sep.wantsLayer = YES;
+            sep.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.30].CGColor;
+            [self.gridDocView addSubview:sep];
+            y += 9.0;
+        }
+    }
+
+    if (matches.count == 0) {
+        NSTextField *none = [NSTextField labelWithString:@"No matching apps"];
+        none.frame = NSMakeRect(16, y + 28, kPopoverWidth - 32, 18);
+        none.alignment = NSTextAlignmentCenter;
+        none.font = [NSFont systemFontOfSize:11.5];
+        none.textColor = [NSColor secondaryLabelColor];
+        [self.gridDocView addSubview:none];
+        y += 70.0;
+    } else {
+        for (NSUInteger idx = 0; idx < matches.count; idx++) {
+            NSDictionary *entry = matches[idx];
+            NSString *pkg = entry[@"package_name"] ?: @"";
+            NSString *label = entry[@"label"] ?: pkg;
+            NSInteger col = (NSInteger)(idx % cols);
+            NSInteger row = (NSInteger)(idx / cols);
+            CGFloat x = padX + (CGFloat)col * (tileW + colGap);
+            CGFloat ty = y + (CGFloat)row * (tileH + rowGap);
+            NSImage *icon = [a iconForPackage:pkg label:label size:36.0];
+            RelayAppTileButton *tile = [[RelayAppTileButton alloc] initWithFrame:NSMakeRect(x, ty, tileW, tileH)
+                                                                     packageName:pkg
+                                                                           label:label
+                                                                            icon:icon];
+            if (lower.length > 0 && idx == 0) {
+                tile.forceHighlighted = YES;
+            }
+            tile.onClick = ^{
+                [weakSelf.app.statusPopover performClose:nil];
+                [weakSelf.app launchAppWithPackage:pkg label:label];
+            };
+            [self.gridDocView addSubview:tile];
+            [self.visibleTiles addObject:tile];
+        }
+        NSInteger totalRows = (NSInteger)((matches.count + cols - 1) / cols);
+        y += (CGFloat)totalRows * (tileH + rowGap) + 8.0;
+    }
+
+    CGFloat minH = self.gridScrollView.bounds.size.height;
+    self.gridDocView.frame = NSMakeRect(0, 0, kPopoverWidth, MAX(minH, y));
+}
+
+- (void)onGridScrollBoundsChanged:(NSNotification *)note {
+    (void)note;
+    NSWindow *win = self.view.window;
+    NSPoint winPt = win ? [win mouseLocationOutsideOfEventStream] : NSZeroPoint;
+    NSPoint clipPt = [self.gridScrollView.contentView convertPoint:winPt fromView:nil];
+    BOOL insideClip = win != nil && NSPointInRect(clipPt, self.gridScrollView.contentView.bounds);
+    NSPoint docPt = insideClip ? [self.gridDocView convertPoint:winPt fromView:nil] : NSMakePoint(-1e6, -1e6);
+
+    for (RelayAppTileButton *tile in self.visibleTiles) {
+        BOOL shouldHover = insideClip && NSPointInRect(docPt, tile.frame);
+        if (tile.isHovered != shouldHover) {
+            tile.isHovered = shouldHover;
+            [tile refreshAppearance];
+        }
+    }
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)updateIconForPackage:(NSString *)pkg {
+    if (!self.isViewLoaded || pkg.length == 0) return;
+    for (RelayAppTileButton *tile in self.visibleTiles) {
+        if ([tile.packageName isEqualToString:pkg]) {
+            tile.iconView.image = [self.app iconForPackage:pkg label:tile.appLabel size:36.0];
+        }
+    }
+}
+
+- (void)focusSearchIfReady {
+    if (!self.isViewLoaded) return;
+    if (!self.showingSettings && !self.appsLoadedArea.hidden && self.view.window) {
+        [self.view.window makeFirstResponder:self.searchField];
+    }
+}
+
+// NSTextFieldDelegate (live search + Return to launch top match + Esc to clear/close)
+- (void)controlTextDidChange:(NSNotification *)obj {
+    if (obj.object != self.searchField) return;
+    self.searchQuery = self.searchField.stringValue ?: @"";
+    self.clearSearchBtn.hidden = (self.searchQuery.length == 0);
+    [self reloadGridOnly];
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
+    (void)textView;
+    if (control != self.searchField) return NO;
+    if (commandSelector == @selector(insertNewline:)) {
+        NSDictionary *first = self.filteredApps.firstObject;
+        if (first) {
+            NSString *pkg = first[@"package_name"] ?: @"";
+            NSString *label = first[@"label"] ?: pkg;
+            if (pkg.length > 0) {
+                [self.app.statusPopover performClose:nil];
+                [self.app launchAppWithPackage:pkg label:label];
+            }
+        }
+        return YES;
+    }
+    if (commandSelector == @selector(cancelOperation:)) {
+        if (self.searchQuery.length > 0) {
+            self.searchField.stringValue = @"";
+            self.searchQuery = @"";
+            self.clearSearchBtn.hidden = YES;
+            [self reloadGridOnly];
+        } else {
+            [self.app.statusPopover performClose:nil];
+        }
+        return YES;
+    }
+    return NO;
+}
+
+// Settings Sub-View Builder (all remaining items from the old Relay.m menu)
+- (void)rebuildSettingsContent {
+    for (NSView *sv in [self.settingsDocView.subviews copy]) {
+        [sv removeFromSuperview];
+    }
+    RelayApp *a = self.app;
+    __weak typeof(self) weakSelf = self;
+
+    __block CGFloat y = 12.0;
+    CGFloat cardX = 12.0;
+    CGFloat cardW = kPopoverWidth - 24.0;
+
+    void (^addSection)(NSString *, NSArray<NSView *> *) = ^(NSString *heading, NSArray<NSView *> *rows) {
+        NSTextField *sec = [NSTextField labelWithString:heading];
+        sec.frame = NSMakeRect(cardX + 6, y, cardW - 12, 13);
+        sec.font = [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold];
+        sec.textColor = [NSColor secondaryLabelColor];
+        [self.settingsDocView addSubview:sec];
+        y += 17.0;
+
+        CGFloat rowH = 28.0;
+        CGFloat cardH = rows.count * rowH + 8.0;
+        NSView *card = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(cardX, y, cardW, cardH)];
+        card.wantsLayer = YES;
+        card.layer.cornerRadius = 8.0;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.layer.backgroundColor = [NSColor.labelColor colorWithAlphaComponent:0.048].CGColor;
+        for (NSUInteger i = 0; i < rows.count; i++) {
+            NSView *r = rows[i];
+            r.frame = NSMakeRect(4, 4 + i * rowH, cardW - 8, rowH);
+            [card addSubview:r];
+        }
+        [self.settingsDocView addSubview:card];
+        y += cardH + 14.0;
+    };
+
+    NSView *(^makeInfoRow)(NSString *, NSColor *, NSString *) = ^NSView *(NSString *sym, NSColor *symColor, NSString *text) {
+        NSView *row = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 6, 16, 16)];
+        NSImage *im = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@""];
+        im = [im imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightRegular]];
+        iv.image = im;
+        iv.imageScaling = NSImageScaleProportionallyDown;
+        iv.contentTintColor = symColor;
+        [row addSubview:iv];
+
+        NSTextField *tf = [NSTextField labelWithString:text];
+        tf.frame = NSMakeRect(28, 6, cardW - 42, 16);
+        tf.font = [NSFont systemFontOfSize:11.5];
+        tf.textColor = [NSColor secondaryLabelColor];
+        tf.lineBreakMode = NSLineBreakByTruncatingTail;
+        [row addSubview:tf];
+        return row;
+    };
+
+    NSView *(^makeActionRow)(NSString *, NSString *, BOOL, BOOL, void (^)(void)) =
+    ^NSView *(NSString *sym, NSString *title, BOOL destructive, BOOL enabled, void (^action)(void)) {
+        RelayHoverButton *btn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        btn.cornerRadius = 6.0;
+        btn.enabled = enabled;
+        NSColor *iconCol = destructive ? [NSColor systemRedColor] : (enabled ? [NSColor secondaryLabelColor] : [NSColor tertiaryLabelColor]);
+        NSColor *textCol = destructive ? [NSColor systemRedColor] : (enabled ? [NSColor labelColor] : [NSColor tertiaryLabelColor]);
+        [btn configureIcon:sym
+                 iconColor:iconCol
+                  iconSize:11.5
+                     title:title
+                titleColor:textCol
+                  fontSize:12.0
+                    weight:NSFontWeightRegular
+                  centered:NO];
+        btn.onClick = action;
+        return btn;
+    };
+
+    // 1. CONNECTION
+    NSMutableArray<NSView *> *connRows = [NSMutableArray array];
+    [connRows addObject:makeActionRow(@"arrow.clockwise", @"Refresh Status", NO, a.busyAction.length == 0, ^{
+        [weakSelf.app onRefreshStatus:nil];
+    })];
+    [connRows addObject:makeActionRow(@"bolt.horizontal", @"Reconnect", NO, YES, ^{
+        [weakSelf.app onReconnect:nil];
+    })];
+    [connRows addObject:makeActionRow(@"square.grid.2x2", @"Refresh App List", NO, a.appcastAvailable, ^{
+        [weakSelf.app onRefreshAppList:nil];
+    })];
+    if (a.deviceLinkConnected && a.keyboxLoaded) {
+        [connRows addObject:makeActionRow(@"iphone.badge.play", @"Trigger Phone Setup Flow…", NO, YES, ^{
+            [weakSelf.app onTriggerAppcastSetup:nil];
+        })];
+    }
+    addSection(@"CONNECTION", connRows);
+
+    // 2. ATTESTATION KEYBOX
+    NSMutableArray<NSView *> *kbRows = [NSMutableArray array];
+    if (a.keyboxLoaded) {
+        NSString *kbInfo = a.keyboxSummary.length > 0 ? a.keyboxSummary : @"Loaded";
+        NSString *attState = a.attestationSent ? @" · Verified" : @"";
+        [kbRows addObject:makeInfoRow(@"checkmark.seal.fill", [NSColor systemGreenColor], [NSString stringWithFormat:@"%@%@", kbInfo, attState])];
+        [kbRows addObject:makeActionRow(@"doc.badge.arrow.up", @"Replace keybox.xml…", NO, YES, ^{
+            [weakSelf.app.statusPopover performClose:nil];
+            [weakSelf.app onImportKeybox:nil];
+        })];
+        [kbRows addObject:makeActionRow(@"trash", @"Remove Keybox", YES, YES, ^{
+            [weakSelf.app onClearKeybox:nil];
+        })];
+    } else {
+        [kbRows addObject:makeActionRow(@"doc.badge.arrow.up", @"Import keybox.xml…", NO, YES, ^{
+            [weakSelf.app.statusPopover performClose:nil];
+            [weakSelf.app onImportKeybox:nil];
+        })];
+    }
+    addSection(@"ATTESTATION KEYBOX", kbRows);
+
+    // 3. GOOGLE ACCOUNT
+    NSMutableArray<NSView *> *acctRows = [NSMutableArray array];
+    if (a.signedIn) {
+        NSString *email = a.accountEmail.length > 0 ? a.accountEmail : @"Signed in";
+        [acctRows addObject:makeInfoRow(@"person.circle.fill", [NSColor secondaryLabelColor], email)];
+        [acctRows addObject:makeActionRow(@"arrow.triangle.2.circlepath", @"Sync Credentials Now", NO, a.busyAction.length == 0, ^{
+            [weakSelf.app onSyncCredentials:nil];
+        })];
+        [acctRows addObject:makeActionRow(@"rectangle.portrait.and.arrow.right", @"Sign Out", YES, a.busyAction.length == 0, ^{
+            [weakSelf.app onGoogleSignOut:nil];
+        })];
+    } else {
+        [acctRows addObject:makeActionRow(@"person.crop.circle.badge.plus", @"Sign in with Google…", NO, a.busyAction.length == 0, ^{
+            [weakSelf.app.statusPopover performClose:nil];
+            [weakSelf.app onGoogleSignIn:nil];
+        })];
+    }
+    addSection(@"GOOGLE ACCOUNT", acctRows);
+
+    CGFloat minH = self.settingsScrollView.bounds.size.height;
+    self.settingsDocView.frame = NSMakeRect(0, 0, kPopoverWidth, MAX(minH, y));
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// RelayApp Implementation
+// ---------------------------------------------------------------------------
 
 @implementation RelayApp
 
@@ -325,6 +1838,22 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         _notifIdToKey = [NSMutableDictionary dictionary];
         _appcastSockFd = -1;
         _phoneApps = @[];
+        _appIconCache = [NSMutableDictionary dictionary];
+
+        NSArray *savedRecents = [[NSUserDefaults standardUserDefaults] stringArrayForKey:kRecentAppsDefaultsKey];
+        _recentPackages = savedRecents ? [savedRecents mutableCopy] : [NSMutableArray array];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        _showMirrorControls = ([ud objectForKey:kShowControlsDefaultsKey] != nil) ? [ud boolForKey:kShowControlsDefaultsKey] : YES;
+
+        _floatingPill = [[RelayFloatingPillController alloc] init];
+        __weak typeof(self) weakSelf = self;
+        _floatingPill.onBack = ^{
+            [weakSelf onAppcastBack:nil];
+        };
+        _floatingPill.onClipboard = ^{
+            [weakSelf onAppcastSendClipboard:nil];
+        };
+
         _fpDomain = [[NSFileProviderDomain alloc] initWithIdentifier:kFileProviderDomainId
                                                          displayName:_deviceName];
         if (@available(macOS 13.0, *)) {
@@ -344,6 +1873,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    [self.floatingPill hideAnimated:NO];
     if (self.fallbackMounted) {
         [self unmountFallbackVolumeSync];
     }
@@ -352,7 +1882,68 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     }
 }
 
-#pragma mark - Native macOS FileProvider (Finder Locations Sidebar, same as Google Drive)
+#pragma mark - App Icon Cache & Labels
+
+- (NSString *)labelForPackage:(NSString *)pkg {
+    if (pkg.length == 0) return @"App";
+    for (NSDictionary *entry in self.phoneApps) {
+        if ([entry[@"package_name"] isEqualToString:pkg]) {
+            NSString *lbl = entry[@"label"];
+            if (lbl.length > 0) return lbl;
+        }
+    }
+    return pkg;
+}
+
+- (NSImage *)iconForPackage:(NSString *)pkg label:(NSString *)label size:(CGFloat)size {
+    if (pkg.length == 0) {
+        return fallbackAppIconForPackage(@"app", label ?: @"App", size);
+    }
+    NSImage *cached = self.appIconCache[pkg];
+    if (cached) {
+        return cached;
+    }
+    NSString *diskPath = cachedIconPathForPackage(pkg);
+    if (diskPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:diskPath]) {
+        NSImage *raw = [[NSImage alloc] initWithContentsOfFile:diskPath];
+        if (raw && raw.isValid && raw.size.width > 0) {
+            NSImage *rounded = roundedAppIconFromImage(raw, 48.0);
+            if (rounded) {
+                self.appIconCache[pkg] = rounded;
+                return rounded;
+            }
+        }
+    }
+    return fallbackAppIconForPackage(pkg, label, size);
+}
+
+- (void)requestMissingIconsForCurrentApps {
+    if (!self.appcastAvailable || self.phoneApps.count == 0) return;
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSDictionary *entry in self.phoneApps) {
+        NSString *pkg = entry[@"package_name"] ?: @"";
+        if (pkg.length == 0) continue;
+        if (self.appIconCache[pkg]) continue;
+        NSString *diskPath = cachedIconPathForPackage(pkg);
+        if (diskPath && [fm fileExistsAtPath:diskPath]) {
+            NSImage *raw = [[NSImage alloc] initWithContentsOfFile:diskPath];
+            if (raw && raw.isValid && raw.size.width > 0) {
+                NSImage *rounded = roundedAppIconFromImage(raw, 48.0);
+                if (rounded) {
+                    self.appIconCache[pkg] = rounded;
+                    continue;
+                }
+            }
+        }
+        [missing addObject:pkg];
+    }
+    if (missing.count > 0) {
+        [self sendDaemonCommand:@{@"cmd": @"fetch_icons", @"packages": missing}];
+    }
+}
+
+#pragma mark - Native macOS FileProvider (Finder Locations Sidebar)
 
 - (void)registerFileProviderDomain {
     __weak typeof(self) weakSelf = self;
@@ -373,7 +1964,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
                                        [strongSelf autoMountFallbackIfNeeded];
                                    }
                                }
-                               [strongSelf rebuildMenu];
+                               [strongSelf refreshPopoverUI];
                            });
                        }];
     };
@@ -426,7 +2017,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
             if (!strongSelf) return;
             strongSelf.fallbackMountInProgress = NO;
             strongSelf.fallbackMounted = ok;
-            [strongSelf rebuildMenu];
+            [strongSelf refreshPopoverUI];
         });
     });
 }
@@ -442,7 +2033,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     self.fallbackMounted = NO;
 }
 
-#pragma mark - Native macOS Notification Center (always on, delivered straight to system panel)
+#pragma mark - Native macOS Notification Center
 
 - (void)setupNotificationCenter {
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
@@ -488,7 +2079,6 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     (void)center;
     BOOL isInitial = [notification.request.content.userInfo[@"is_initial"] boolValue];
     if (isInitial) {
-        // Place existing unread phone notifications quietly in macOS Notification Center panel
         completionHandler(UNNotificationPresentationOptionList);
     } else {
         completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList);
@@ -534,7 +2124,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     NSNumber *replyIdx = ev[@"reply_action_index"] ?: @(0);
     BOOL isInitial = [ev[@"is_initial"] boolValue];
 
-    // Deduplicate initial unread notifications across reconnects
     if (isInitial && key.length > 0 && [self.seenNotificationKeys containsObject:key]) {
         return;
     }
@@ -577,14 +2166,25 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:nil];
 }
 
-#pragma mark - Status Bar Item & Dynamic Menu
+#pragma mark - Status Bar Item & Unified Popover
 
 - (void)setupStatusItem {
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.menu = [[NSMenu alloc] initWithTitle:@"Relay"];
-    self.statusItem.menu = self.menu;
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (btn) {
+        btn.target = self;
+        btn.action = @selector(onTogglePopover:);
+    }
+
+    self.popoverVC = [[RelayPopoverController alloc] initWithApp:self];
+    self.statusPopover = [[NSPopover alloc] init];
+    self.statusPopover.contentViewController = self.popoverVC;
+    self.statusPopover.contentSize = NSMakeSize(kPopoverWidth, kPopoverHeight);
+    self.statusPopover.behavior = NSPopoverBehaviorTransient;
+    self.statusPopover.animates = YES;
+    self.statusPopover.delegate = self;
+
     [self updateStatusIcon];
-    [self rebuildMenu];
 }
 
 - (void)updateStatusIcon {
@@ -604,242 +2204,38 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     }
 }
 
-- (void)rebuildMenu {
-    [self.menu removeAllItems];
-
-    // Header (no battery % inside menu — shown only in the status bar directly)
-    NSString *headerTitle = nil;
-    if (!self.signedIn && self.credentialCount == 0) {
-        NSString *sub = self.busyAction.length > 0 ? self.busyAction : @"Sign in with Google to connect";
-        headerTitle = [NSString stringWithFormat:@"Relay — %@", sub];
-    } else {
-        NSString *connText = @"Searching for phone...";
-        if (self.busyAction.length > 0) {
-            connText = self.busyAction;
-        } else if (self.hotspotActive) {
-            connText = @"Connected (Instant Hotspot)";
-        } else if (self.deviceLinkConnected) {
-            connText = @"Connected (Wi-Fi LAN)";
-        } else if (self.bleNearby) {
-            connText = @"Nearby (Bluetooth LE)";
-        }
-        headerTitle = [NSString stringWithFormat:@"%@ — %@", self.deviceName, connText];
+- (void)refreshPopoverUI {
+    if (self.popoverVC.isViewLoaded) {
+        [self.popoverVC reloadAll];
     }
-    NSMenuItem *titleItem = [[NSMenuItem alloc] initWithTitle:headerTitle
-                                                       action:nil
-                                                keyEquivalent:@""];
-    titleItem.enabled = NO;
-    [self.menu addItem:titleItem];
+}
 
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    if (!self.signedIn && self.credentialCount == 0) {
-        NSMenuItem *signInItem = [[NSMenuItem alloc] initWithTitle:@"Sign in with Google..."
-                                                            action:@selector(onGoogleSignIn:)
-                                                     keyEquivalent:@""];
-        signInItem.target = self;
-        signInItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:signInItem];
-
-        [self.menu addItem:[NSMenuItem separatorItem]];
-
-        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit"
-                                                          action:@selector(onQuit:)
-                                                   keyEquivalent:@"q"];
-        quitItem.target = self;
-        [self.menu addItem:quitItem];
+- (void)onTogglePopover:(id)sender {
+    (void)sender;
+    if (self.statusPopover.isShown) {
+        [self.statusPopover performClose:nil];
         return;
     }
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
 
-    // Dynamic Hotspot & Phone Wi-Fi Buttons
-    BOOL addedNetworkBtn = NO;
-    if (self.hotspotActive) {
-        NSMenuItem *hsItem = [[NSMenuItem alloc] initWithTitle:@"Stop Instant Hotspot"
-                                                        action:@selector(onStopHotspot:)
-                                                 keyEquivalent:@""];
-        hsItem.target = self;
-        hsItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:hsItem];
-        addedNetworkBtn = YES;
-    } else if (self.hotspotAvailable) {
-        NSMenuItem *hsItem = [[NSMenuItem alloc] initWithTitle:@"Start Instant Hotspot"
-                                                        action:@selector(onStartHotspot:)
-                                                 keyEquivalent:@""];
-        hsItem.target = self;
-        hsItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:hsItem];
-        addedNetworkBtn = YES;
+    self.popoverVC.showingSettings = NO;
+    [self.popoverVC reloadAll];
+    [self.statusPopover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+    [NSApp activateIgnoringOtherApps:YES];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.popoverVC focusSearchIfReady];
+    });
+}
+
+- (void)popoverDidClose:(NSNotification *)notification {
+    (void)notification;
+    if (self.popoverVC.isViewLoaded) {
+        self.popoverVC.showingSettings = NO;
+        self.popoverVC.searchQuery = @"";
+        self.popoverVC.searchField.stringValue = @"";
+        self.popoverVC.clearSearchBtn.hidden = YES;
     }
-    if (self.wifiShareAvailable && self.wifiShareSsid.length > 0) {
-        NSString *label = [NSString stringWithFormat:@"Connect to Phone's Wi-Fi (%@)", self.wifiShareSsid];
-        NSMenuItem *wfItem = [[NSMenuItem alloc] initWithTitle:label
-                                                        action:@selector(onConnectPhoneWifi:)
-                                                 keyEquivalent:@""];
-        wfItem.target = self;
-        wfItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:wfItem];
-        addedNetworkBtn = YES;
-    }
-    if (addedNetworkBtn) {
-        [self.menu addItem:[NSMenuItem separatorItem]];
-    }
-
-    // Finder Files Section
-    NSString *finderTitle = [NSString stringWithFormat:@"Open %@ in Finder", self.deviceName];
-    NSMenuItem *filesItem = [[NSMenuItem alloc] initWithTitle:finderTitle
-                                                       action:@selector(onOpenFinderFiles:)
-                                                keyEquivalent:@"f"];
-    filesItem.target = self;
-    filesItem.enabled = self.fileProviderActive || self.fallbackMounted || self.deviceLinkConnected;
-    [self.menu addItem:filesItem];
-
-    // App Mirroring & Attestation Keybox Section
-    if (self.appcastAvailable) {
-        NSMenuItem *mirrorRoot = [[NSMenuItem alloc] initWithTitle:@"Mirror App"
-                                                            action:nil
-                                                     keyEquivalent:@""];
-        NSMenu *appsMenu = [[NSMenu alloc] initWithTitle:@"Mirror App"];
-        if (self.appcastActive) {
-            NSMenuItem *stopItem = [[NSMenuItem alloc] initWithTitle:@"Stop App Mirroring"
-                                                              action:@selector(onStopAppcast:)
-                                                       keyEquivalent:@""];
-            stopItem.target = self;
-            [appsMenu addItem:stopItem];
-            [appsMenu addItem:[NSMenuItem separatorItem]];
-        }
-        if (self.phoneApps.count > 0) {
-            for (NSDictionary *app in self.phoneApps) {
-                NSString *pkg = app[@"package_name"] ?: @"";
-                NSString *label = app[@"label"] ?: pkg;
-                if (pkg.length == 0) continue;
-                NSMenuItem *ai = [[NSMenuItem alloc] initWithTitle:label
-                                                            action:@selector(onLaunchMirrorApp:)
-                                                     keyEquivalent:@""];
-                ai.target = self;
-                ai.representedObject = pkg;
-                [appsMenu addItem:ai];
-            }
-            [appsMenu addItem:[NSMenuItem separatorItem]];
-        } else {
-            NSMenuItem *emptyItem = [[NSMenuItem alloc] initWithTitle:@"Loading apps..."
-                                                               action:nil
-                                                        keyEquivalent:@""];
-            emptyItem.enabled = NO;
-            [appsMenu addItem:emptyItem];
-        }
-        NSMenuItem *refreshApps = [[NSMenuItem alloc] initWithTitle:@"Refresh App List"
-                                                             action:@selector(onRefreshAppList:)
-                                                      keyEquivalent:@""];
-        refreshApps.target = self;
-        [appsMenu addItem:refreshApps];
-
-        NSMenuItem *setupItem = [[NSMenuItem alloc] initWithTitle:@"Enable App Mirroring on Phone..."
-                                                           action:@selector(onTriggerAppcastSetup:)
-                                                    keyEquivalent:@""];
-        setupItem.target = self;
-        [appsMenu addItem:setupItem];
-
-        mirrorRoot.submenu = appsMenu;
-        [self.menu addItem:mirrorRoot];
-    } else if (self.keyboxLoaded && self.deviceLinkConnected) {
-        NSMenuItem *setupItem = [[NSMenuItem alloc] initWithTitle:@"Enable App Mirroring on Phone..."
-                                                           action:@selector(onTriggerAppcastSetup:)
-                                                    keyEquivalent:@""];
-        setupItem.target = self;
-        [self.menu addItem:setupItem];
-    }
-
-    if (self.keyboxLoaded) {
-        NSMenuItem *kbRoot = [[NSMenuItem alloc] initWithTitle:@"Attestation Keybox"
-                                                        action:nil
-                                                 keyEquivalent:@""];
-        NSMenu *kbMenu = [[NSMenu alloc] initWithTitle:@"Attestation Keybox"];
-        NSString *kbInfo = self.keyboxSummary.length > 0 ? self.keyboxSummary : @"Loaded";
-        NSString *attState = self.attestationSent ? @" (Handshake sent)" : @"";
-        NSMenuItem *kbStatus = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%@%@", kbInfo, attState]
-                                                          action:nil
-                                                   keyEquivalent:@""];
-        kbStatus.enabled = NO;
-        [kbMenu addItem:kbStatus];
-        [kbMenu addItem:[NSMenuItem separatorItem]];
-
-        NSMenuItem *replaceKb = [[NSMenuItem alloc] initWithTitle:@"Replace keybox.xml..."
-                                                           action:@selector(onImportKeybox:)
-                                                    keyEquivalent:@""];
-        replaceKb.target = self;
-        [kbMenu addItem:replaceKb];
-
-        NSMenuItem *clearKb = [[NSMenuItem alloc] initWithTitle:@"Remove Keybox"
-                                                         action:@selector(onClearKeybox:)
-                                                  keyEquivalent:@""];
-        clearKb.target = self;
-        [kbMenu addItem:clearKb];
-
-        kbRoot.submenu = kbMenu;
-        [self.menu addItem:kbRoot];
-    } else {
-        NSMenuItem *importKb = [[NSMenuItem alloc] initWithTitle:@"Import Attestation Keybox (keybox.xml)..."
-                                                          action:@selector(onImportKeybox:)
-                                                   keyEquivalent:@""];
-        importKb.target = self;
-        [self.menu addItem:importKb];
-    }
-
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    // Google Account Section
-    if (self.signedIn) {
-        NSString *acctTitle = self.accountEmail.length > 0
-            ? [NSString stringWithFormat:@"Google Account: %@", self.accountEmail]
-            : @"Google Account: Signed in";
-        NSMenuItem *acctItem = [[NSMenuItem alloc] initWithTitle:acctTitle
-                                                          action:nil
-                                                   keyEquivalent:@""];
-        acctItem.enabled = NO;
-        [self.menu addItem:acctItem];
-
-        NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"Sync Credentials Now"
-                                                          action:@selector(onSyncCredentials:)
-                                                   keyEquivalent:@""];
-        syncItem.target = self;
-        syncItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:syncItem];
-
-        NSMenuItem *signOutItem = [[NSMenuItem alloc] initWithTitle:@"Sign Out"
-                                                             action:@selector(onGoogleSignOut:)
-                                                      keyEquivalent:@""];
-        signOutItem.target = self;
-        signOutItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:signOutItem];
-    } else {
-        NSMenuItem *signInItem = [[NSMenuItem alloc] initWithTitle:@"Sign in with Google..."
-                                                            action:@selector(onGoogleSignIn:)
-                                                     keyEquivalent:@""];
-        signInItem.target = self;
-        signInItem.enabled = (self.busyAction.length == 0);
-        [self.menu addItem:signInItem];
-    }
-
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *refreshItem = [[NSMenuItem alloc] initWithTitle:@"Refresh Status"
-                                                         action:@selector(onRefreshStatus:)
-                                                  keyEquivalent:@"r"];
-    refreshItem.target = self;
-    refreshItem.enabled = (self.busyAction.length == 0);
-    [self.menu addItem:refreshItem];
-
-    NSMenuItem *reconnectItem = [[NSMenuItem alloc] initWithTitle:@"Reconnect"
-                                                           action:@selector(onReconnect:)
-                                                    keyEquivalent:@""];
-    reconnectItem.target = self;
-    [self.menu addItem:reconnectItem];
-
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit"
-                                                      action:@selector(onQuit:)
-                                               keyEquivalent:@"q"];
-    quitItem.target = self;
-    [self.menu addItem:quitItem];
 }
 
 #pragma mark - Native Google Sign-In Window (WKWebView)
@@ -872,8 +2268,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     WKWebView *wv = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
     wv.navigationDelegate = self;
     wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    // Match native macOS WebKit/Safari UA so Google's JS integrity check passes cleanly
-    // and registers this login session as a Mac instead of spoofing an Android phone.
     wv.customUserAgent =
         @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
 
@@ -904,7 +2298,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         [self.loginWindow orderOut:nil];
         self.loginWindow = nil;
     }
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    if (!self.appcastWindow) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    }
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
@@ -937,103 +2333,487 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     }];
 }
 
-- (void)windowWillClose:(NSNotification *)notification {
-    if (notification.object == self.loginWindow) {
-        [self closeGoogleSignInWindow];
-    } else if (notification.object == self.appcastWindow) {
-        [self closeAppCastWindowAndStopDaemon:YES];
+#pragma mark - AirSync-Mac Newer Stream Window (macOS 14 10pt Window + 24pt Hover Video + Free Resize)
+
+- (NSSize)preferredAppCastWindowSize {
+    NSRect vis = [NSScreen mainScreen].visibleFrame;
+    CGFloat maxH = MAX(480.0, vis.size.height - 96.0);
+    CGFloat maxW = MAX(320.0, vis.size.width - 96.0);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    CGFloat savedW = [ud doubleForKey:kAppCastWinWDefaultsKey];
+    CGFloat savedH = [ud doubleForKey:kAppCastWinHDefaultsKey];
+    if (savedW >= 240.0 && savedH >= 320.0) {
+        return NSMakeSize(MIN(maxW, round(savedW)), MIN(maxH, round(savedH)));
     }
+    CGFloat h = MIN(kDefaultStreamWinHeight, maxH);
+    CGFloat w = MIN(maxW, round(h * (kDefaultStreamWinWidth / kDefaultStreamWinHeight)));
+    return NSMakeSize(MAX(340.0, w), h);
 }
 
-- (void)windowDidEndLiveResize:(NSNotification *)notification {
-    if (notification.object == self.appcastWindow && self.appcastView) {
-        NSSize sz = self.appcastView.bounds.size;
-        CGFloat scale = self.appcastWindow.backingScaleFactor > 0 ? self.appcastWindow.backingScaleFactor : 2.0;
-        double rawW = MAX(320.0, sz.width * scale);
-        double rawH = MAX(480.0, sz.height * scale);
-        double maxW = rawH > rawW ? 1080.0 : 1920.0;
-        double maxH = rawH > rawW ? 1920.0 : 1080.0;
-        double clamp = MIN(1.0, MIN(maxW / rawW, maxH / rawH));
-        int w = ((int)round(rawW * clamp) + 15) & ~15;
-        int h = ((int)round(rawH * clamp) + 15) & ~15;
-        int dpi = (int)MAX(200, MIN(420, round(180.0 * scale * clamp)));
-        self.appcastView.requestedWidth = w;
-        self.appcastView.requestedHeight = h;
-        [self sendDaemonCommand:@{
-            @"cmd": @"appcast_resize",
-            @"width": @(w),
-            @"height": @(h),
-            @"dpi": @(dpi)
-        }];
-    }
+- (void)computeStreamParamsForWindowSize:(NSSize)sz
+                            backingScale:(CGFloat)scale
+                                outWidth:(int *)outW
+                               outHeight:(int *)outH
+                                  outDpi:(int *)outDpi {
+    CGFloat s = scale > 0 ? scale : 2.0;
+    double rawW = MAX(320.0, sz.width * s);
+    double rawH = MAX(480.0, sz.height * s);
+    double maxW = rawH > rawW ? 1080.0 : 1920.0;
+    double maxH = rawH > rawW ? 1920.0 : 1080.0;
+    double clamp = MIN(1.0, MIN(maxW / rawW, maxH / rawH));
+    int w = MAX(320, ((int)llround((rawW * clamp) / 16.0)) * 16);
+    int h = MAX(480, ((int)llround((rawH * clamp) / 16.0)) * 16);
+    int dpi = (int)MAX(200, MIN(420, round(165.0 * s * clamp)));
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    if (outDpi) *outDpi = dpi;
 }
 
-#pragma mark - Native App Mirroring Window (VideoToolbox / AVSampleBufferDisplayLayer)
-
-- (void)openAppCastWindowForPackage:(NSString *)pkg videoPort:(uint16_t)port width:(NSInteger)w height:(NSInteger)h {
-    [self closeAppCastWindowAndStopDaemon:NO];
-
+- (void)ensureAppCastWindowForPackage:(NSString *)pkg label:(NSString *)label width:(NSInteger)w height:(NSInteger)h {
+    NSString *niceLabel = label.length > 0 ? label : [self labelForPackage:pkg];
     self.appcastPackage = pkg;
+    self.appcastAppLabel = niceLabel;
+
+    if (self.appcastWindow) {
+        [self updateAppCastHeaderTitle];
+        self.appcastConnectingIcon.image = [self iconForPackage:pkg label:niceLabel size:48.0];
+        [self.appcastWindow makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        return;
+    }
+
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-    NSInteger reqW = w > 0 ? w : 864;
-    NSInteger reqH = h > 0 ? h : 1920;
-    NSRect vis = [NSScreen mainScreen].visibleFrame;
-    CGFloat maxVideoH = MAX(520.0, MIN(780.0, vis.size.height - 110.0));
-    CGFloat aspect = (CGFloat)reqW / (CGFloat)reqH;
-    CGFloat videoH = maxVideoH;
-    CGFloat videoW = round(videoH * aspect);
-    CGFloat winW = MAX(320.0, videoW);
-    CGFloat winH = videoH + 36.0;
+    NSSize prefSz = [self preferredAppCastWindowSize];
+    CGFloat winW = prefSz.width;
+    CGFloat winH = prefSz.height;
+    int defW = 848, defH = 1440, defDpi = 330;
+    [self computeStreamParamsForWindowSize:prefSz
+                              backingScale:[NSScreen mainScreen].backingScaleFactor
+                                  outWidth:&defW
+                                 outHeight:&defH
+                                    outDpi:&defDpi];
+    NSInteger reqW = w > 0 ? w : defW;
+    NSInteger reqH = h > 0 ? h : defH;
+
     NSRect frame = NSMakeRect(0, 0, winW, winH);
     NSWindow *win = [[NSWindow alloc]
         initWithContentRect:frame
-                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    win.title = [NSString stringWithFormat:@"%@ — %@", self.deviceName, pkg];
+    win.backgroundColor = [NSColor clearColor];
+    win.opaque = NO;
+    win.hasShadow = YES;
+    win.titlebarAppearsTransparent = YES;
+    win.titleVisibility = NSWindowTitleHidden;
+    win.movableByWindowBackground = NO;
+    win.restorable = NO;
+    win.level = NSFloatingWindowLevel;
+    win.minSize = NSMakeSize(240.0, 320.0);
+    // Free resizing enabled (no contentAspectRatio lock!) — windowDidEndLiveResize resizes Android VirtualDisplay!
     win.delegate = self;
     win.releasedWhenClosed = NO;
+
+    [win standardWindowButton:NSWindowCloseButton].hidden = YES;
+    [win standardWindowButton:NSWindowMiniaturizeButton].hidden = YES;
+    [win standardWindowButton:NSWindowZoomButton].hidden = YES;
+    win.movable = NO;
     [win center];
 
     NSView *root = [[NSView alloc] initWithFrame:frame];
     root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = [NSColor clearColor].CGColor;
 
-    NSRect barFrame = NSMakeRect(0, frame.size.height - 36.0, frame.size.width, 36.0);
-    NSView *bar = [[NSView alloc] initWithFrame:barFrame];
-    bar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    // Outer frosted macOS 14 window shell (tight 10pt corner radius)
+    NSVisualEffectView *shell = [[NSVisualEffectView alloc] initWithFrame:root.bounds];
+    shell.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    shell.material = NSVisualEffectMaterialHUDWindow;
+    shell.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    shell.state = NSVisualEffectStateActive;
+    shell.wantsLayer = YES;
+    shell.layer.cornerRadius = kMacOS14WindowRadius;
+    shell.layer.cornerCurve = kCACornerCurveContinuous;
+    shell.layer.masksToBounds = YES;
+    shell.layer.borderWidth = 0.75;
+    shell.layer.borderColor = [NSColor.whiteColor colorWithAlphaComponent:0.14].CGColor;
+    shell.alphaValue = 0.94;
+    [root addSubview:shell];
+    self.appcastOuterShell = shell;
 
-    NSButton *backBtn = [NSButton buttonWithTitle:@"← Back" target:self action:@selector(onAppcastBack:)];
-    backBtn.frame = NSMakeRect(8, 4, 80, 28);
-    [bar addSubview:backBtn];
+    // Video clip container (10pt edge-to-edge normally, animates smoothly to 24pt inset on hover)
+    NSView *clip = [[NSView alloc] initWithFrame:root.bounds];
+    clip.wantsLayer = YES;
+    clip.layer.masksToBounds = YES;
+    clip.layer.cornerRadius = kMacOS14WindowRadius;
+    clip.layer.cornerCurve = kCACornerCurveContinuous;
+    clip.layer.backgroundColor = [NSColor clearColor].CGColor;
+    [root addSubview:clip];
+    self.appcastVideoClipView = clip;
 
-    NSButton *clipBtn = [NSButton buttonWithTitle:@"Send Clipboard" target:self action:@selector(onAppcastSendClipboard:)];
-    clipBtn.frame = NSMakeRect(96, 4, 130, 28);
-    [bar addSubview:clipBtn];
-
-    NSRect videoFrame = NSMakeRect(0, 0, frame.size.width, frame.size.height - 36.0);
-    RelayAppCastView *videoView = [[RelayAppCastView alloc] initWithFrame:videoFrame];
+    RelayAppCastView *videoView = [[RelayAppCastView alloc] initWithFrame:clip.bounds];
     videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     videoView.requestedWidth = reqW;
     videoView.requestedHeight = reqH;
     videoView.streamWidth = reqW;
     videoView.streamHeight = reqH;
+    videoView.alphaValue = 0.0;
     __weak typeof(self) weakSelf = self;
     videoView.commandSink = ^(NSDictionary *cmd) {
         [weakSelf sendDaemonCommand:cmd];
     };
-
-    [root addSubview:videoView];
-    [root addSubview:bar];
-    win.contentView = root;
-
-    self.appcastWindow = win;
+    videoView.onToggleControlsShortcut = ^{
+        [weakSelf toggleMirrorControls];
+    };
+    videoView.onCloseShortcut = ^{
+        [weakSelf closeAppCastWindowAndStopDaemon:YES];
+    };
+    videoView.onToastMessage = ^(NSString *msg) {
+        [weakSelf showStreamToast:msg];
+    };
+    [clip addSubview:videoView];
     self.appcastView = videoView;
+
+    // Loading overlay (centered app logo + spinner only — used on launch AND while resizing)
+    NSView *conn = [[NSView alloc] initWithFrame:clip.bounds];
+    conn.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [clip addSubview:conn];
+    self.appcastConnectingOverlay = conn;
+
+    NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 48, 48)];
+    iconView.image = [self iconForPackage:pkg label:niceLabel size:48.0];
+    [conn addSubview:iconView];
+    self.appcastConnectingIcon = iconView;
+
+    NSProgressIndicator *spin = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 18, 18)];
+    spin.style = NSProgressIndicatorStyleSpinning;
+    spin.controlSize = NSControlSizeSmall;
+    [spin startAnimation:nil];
+    [conn addSubview:spin];
+    self.appcastConnectingSpinner = spin;
+
+    // Subtle toast pill inside video clip
+    NSTextField *toast = [NSTextField labelWithString:@""];
+    toast.alignment = NSTextAlignmentCenter;
+    toast.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    toast.textColor = [NSColor whiteColor];
+    toast.wantsLayer = YES;
+    toast.layer.backgroundColor = [NSColor.blackColor colorWithAlphaComponent:0.74].CGColor;
+    toast.layer.cornerRadius = 11.0;
+    toast.layer.masksToBounds = YES;
+    toast.alphaValue = 0.0;
+    toast.frame = NSMakeRect((winW - 140) * 0.5, 16, 140, 22);
+    toast.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMaxYMargin;
+    [clip addSubview:toast];
+    self.appcastToastLabel = toast;
+
+    // Hover-revealed 36pt draggable header
+    RelayDragHeaderView *header = [[RelayDragHeaderView alloc] initWithFrame:NSMakeRect(0, winH - kHoverHeaderHeight, winW, kHoverHeaderHeight)];
+    header.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    header.alphaValue = 0.0;
+    header.hidden = YES;
+    header.onMouseExit = ^{
+        [weakSelf setAppCastHovering:NO];
+    };
+    [root addSubview:header];
+    self.appcastHeaderView = header;
+
+    NSTextField *hdrTitle = [NSTextField labelWithString:@""];
+    hdrTitle.frame = NSMakeRect(66, 9, winW - 132, 18);
+    hdrTitle.autoresizingMask = NSViewWidthSizable;
+    hdrTitle.alignment = NSTextAlignmentCenter;
+    hdrTitle.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+    hdrTitle.textColor = [NSColor.labelColor colorWithAlphaComponent:0.75];
+    hdrTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    [header addSubview:hdrTitle];
+    self.appcastHeaderTitle = hdrTitle;
+
+    // Bottom hover hint ("⌘B to toggle controls")
+    NSTextField *hint = [NSTextField labelWithString:@"⌘B to toggle controls"];
+    hint.frame = NSMakeRect(16, 6, winW - 32, 14);
+    hint.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+    hint.alignment = NSTextAlignmentCenter;
+    hint.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
+    hint.textColor = [NSColor.labelColor colorWithAlphaComponent:0.45];
+    hint.alphaValue = 0.0;
+    [root addSubview:hint];
+    self.appcastControlsHint = hint;
+
+    // Top 10pt invisible hover trigger strip
+    RelayHoverTriggerView *trigger = [[RelayHoverTriggerView alloc] initWithFrame:NSMakeRect(0, winH - 10.0, winW, 10.0)];
+    trigger.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    trigger.onMouseEnter = ^{
+        [weakSelf setAppCastHovering:YES];
+    };
+    [root addSubview:trigger];
+    self.appcastTopHoverStrip = trigger;
+
+    win.contentView = root;
+    self.appcastWindow = win;
+    self.appcastHovering = NO;
+    self.appcastFirstFrameReceived = NO;
+
+    [self updateAppCastHeaderTitle];
+    [self layoutAppCastVideoClipAnimated:NO];
 
     [win makeKeyAndOrderFront:nil];
     [win makeFirstResponder:videoView];
     [NSApp activateIgnoringOtherApps:YES];
+    self.appcastWindowActive = YES;
+    [self refreshPopoverUI];
+}
 
+- (void)updateAppCastHeaderTitle {
+    if (!self.appcastWindow) return;
+    NSString *appName = self.appcastAppLabel.length > 0 ? self.appcastAppLabel : [self labelForPackage:self.appcastPackage];
+    NSString *t = [NSString stringWithFormat:@"%@ · %@", self.deviceName ?: @"Phone", appName];
+    self.appcastWindow.title = t;
+    self.appcastHeaderTitle.stringValue = t;
+}
+
+- (void)centerConnectingOverlaySubviews {
+    if (!self.appcastConnectingOverlay) return;
+    CGFloat w = self.appcastConnectingOverlay.bounds.size.width;
+    CGFloat h = self.appcastConnectingOverlay.bounds.size.height;
+    CGFloat iconSz = 48.0;
+    if (self.appcastConnectingSpinner.hidden) {
+        // Resize mode: dead-center ONLY the app logo (no spinner)
+        self.appcastConnectingIcon.frame = NSMakeRect(floor((w - iconSz) * 0.5),
+                                                      floor((h - iconSz) * 0.5),
+                                                      iconSz,
+                                                      iconSz);
+    } else {
+        // Initial launch mode: dead-center app logo + spinner together
+        CGFloat spinSz = 18.0;
+        CGFloat gap = 14.0;
+        CGFloat totalH = iconSz + gap + spinSz;
+        CGFloat blockY = floor((h - totalH) * 0.5);
+        self.appcastConnectingSpinner.frame = NSMakeRect(floor((w - spinSz) * 0.5), blockY, spinSz, spinSz);
+        self.appcastConnectingIcon.frame = NSMakeRect(floor((w - iconSz) * 0.5), blockY + spinSz + gap, iconSz, iconSz);
+    }
+}
+
+- (void)layoutAppCastVideoClipAnimated:(BOOL)animated {
+    if (!self.appcastWindow || !self.appcastVideoClipView) return;
+    NSRect bounds = self.appcastWindow.contentView.bounds;
+    NSRect targetFrame;
+    CGFloat targetRadius;
+    CGFloat shellAlpha;
+    BOOL showingLoading = (!self.appcastFirstFrameReceived || self.appcastResizing);
+
+    if (self.appcastHovering) {
+        // AirSync-Mac hover inset inside 10pt macOS 14 window:
+        // preserve window aspect ratio inside [top: 44, bottom: 24, sides: 8] so video never crops or letterboxes!
+        CGFloat topInset = kHoverHeaderHeight + 8.0;
+        CGFloat bottomInset = 24.0;
+        CGFloat sideInset = 8.0;
+        CGFloat availW = MAX(40.0, bounds.size.width - sideInset * 2.0);
+        CGFloat availH = MAX(40.0, bounds.size.height - topInset - bottomInset);
+        CGFloat fitScale = MIN(availW / MAX(bounds.size.width, 1.0), availH / MAX(bounds.size.height, 1.0));
+        CGFloat fw = round(bounds.size.width * fitScale);
+        CGFloat fh = round(bounds.size.height * fitScale);
+        CGFloat fx = floor((bounds.size.width - fw) * 0.5);
+        CGFloat fy = floor(bottomInset + (availH - fh) * 0.5);
+        targetFrame = NSMakeRect(fx, fy, fw, fh);
+        targetRadius = kHoverVideoRadius;
+        shellAlpha = 0.94;
+    } else {
+        targetFrame = bounds;
+        targetRadius = kMacOS14WindowRadius;
+        shellAlpha = showingLoading ? 0.94 : 0.0;
+    }
+
+    if (!animated) {
+        self.appcastVideoClipView.frame = targetFrame;
+        self.appcastVideoClipView.layer.cornerRadius = targetRadius;
+        self.appcastOuterShell.alphaValue = shellAlpha;
+        [self centerConnectingOverlaySubviews];
+        return;
+    }
+
+    CABasicAnimation *radAnim = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+    radAnim.fromValue = @(self.appcastVideoClipView.layer.presentationLayer ? self.appcastVideoClipView.layer.presentationLayer.cornerRadius : self.appcastVideoClipView.layer.cornerRadius);
+    radAnim.toValue = @(targetRadius);
+    radAnim.duration = 0.26;
+    radAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    self.appcastVideoClipView.layer.cornerRadius = targetRadius;
+    [self.appcastVideoClipView.layer addAnimation:radAnim forKey:@"cornerRadius"];
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.26;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        self.appcastVideoClipView.animator.frame = targetFrame;
+        self.appcastOuterShell.animator.alphaValue = shellAlpha;
+        self.appcastControlsHint.animator.alphaValue = self.appcastHovering ? 1.0 : 0.0;
+    } completionHandler:^{
+        [self centerConnectingOverlaySubviews];
+    }];
+}
+
+- (void)setAppCastHovering:(BOOL)hovering {
+    if (!self.appcastWindow || self.appcastHovering == hovering) return;
+    self.appcastHovering = hovering;
+
+    self.appcastWindow.movable = hovering;
+    [self.appcastWindow standardWindowButton:NSWindowCloseButton].hidden = !hovering;
+    [self.appcastWindow standardWindowButton:NSWindowMiniaturizeButton].hidden = !hovering;
+    [self.appcastWindow standardWindowButton:NSWindowZoomButton].hidden = YES;
+
+    if (hovering) {
+        self.appcastTopHoverStrip.hidden = YES;
+        self.appcastHeaderView.hidden = NO;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.20;
+            self.appcastHeaderView.animator.alphaValue = 1.0;
+        } completionHandler:nil];
+    } else {
+        self.appcastTopHoverStrip.hidden = NO;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.18;
+            self.appcastHeaderView.animator.alphaValue = 0.0;
+        } completionHandler:^{
+            if (!self.appcastHovering) {
+                self.appcastHeaderView.hidden = YES;
+            }
+        }];
+    }
+
+    [self layoutAppCastVideoClipAnimated:YES];
+}
+
+- (void)showAppCastLoadingOverlayAnimated:(BOOL)animated showSpinner:(BOOL)showSpinner {
+    if (!self.appcastWindow || !self.appcastConnectingOverlay) return;
+    self.appcastConnectingIcon.image = [self iconForPackage:self.appcastPackage
+                                                      label:self.appcastAppLabel
+                                                       size:48.0];
+    self.appcastConnectingSpinner.hidden = !showSpinner;
+    if (showSpinner) {
+        [self.appcastConnectingSpinner startAnimation:nil];
+    } else {
+        [self.appcastConnectingSpinner stopAnimation:nil];
+    }
+    [self centerConnectingOverlaySubviews];
+    self.appcastConnectingOverlay.hidden = NO;
+
+    if (!animated) {
+        self.appcastView.alphaValue = 0.0;
+        self.appcastConnectingOverlay.alphaValue = 1.0;
+        self.appcastOuterShell.alphaValue = 0.94;
+        return;
+    }
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.18;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        self.appcastView.animator.alphaValue = 0.0;
+        self.appcastConnectingOverlay.animator.alphaValue = 1.0;
+        self.appcastOuterShell.animator.alphaValue = 0.94;
+    } completionHandler:nil];
+}
+
+- (void)hideAppCastLoadingOverlay {
+    if (!self.appcastWindow) return;
+    if (self.appcastResizeRevealBlock) {
+        dispatch_block_cancel(self.appcastResizeRevealBlock);
+        self.appcastResizeRevealBlock = nil;
+    }
+    self.appcastResizing = NO;
+    [self.appcastConnectingSpinner stopAnimation:nil];
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.32;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        self.appcastView.animator.alphaValue = 1.0;
+        self.appcastConnectingOverlay.animator.alphaValue = 0.0;
+        if (!self.appcastHovering) {
+            self.appcastOuterShell.animator.alphaValue = 0.0;
+        }
+    } completionHandler:^{
+        if (!self.appcastResizing && self.appcastFirstFrameReceived) {
+            self.appcastConnectingOverlay.hidden = YES;
+        }
+    }];
+
+    [self updateFloatingPillVisibility];
+}
+
+- (void)handleAppCastFrameRenderedWithWidth:(NSInteger)fw height:(NSInteger)fh {
+    if (!self.appcastWindow) return;
+    if (!self.appcastFirstFrameReceived) {
+        self.appcastFirstFrameReceived = YES;
+        [self hideAppCastLoadingOverlay];
+        return;
+    }
+    if (self.appcastResizing && !self.appcastLiveResizeInProgress) {
+        if (fw > 0 && fh > 0 && (fw != self.appcastResizePrevW || fh != self.appcastResizePrevH)) {
+            [self hideAppCastLoadingOverlay];
+        }
+    }
+}
+
+- (void)toggleMirrorControls {
+    self.showMirrorControls = !self.showMirrorControls;
+    [[NSUserDefaults standardUserDefaults] setBool:self.showMirrorControls forKey:kShowControlsDefaultsKey];
+    [self updateFloatingPillVisibility];
+}
+
+- (void)updateFloatingPillVisibility {
+    if (!self.appcastWindow) {
+        [self.floatingPill hideAnimated:NO];
+        return;
+    }
+    if (self.appcastWindowActive && self.appcastFirstFrameReceived && self.showMirrorControls) {
+        [self.floatingPill showRelativeToParent:self.appcastWindow];
+    } else {
+        [self.floatingPill hideAnimated:YES];
+    }
+}
+
+- (void)showStreamToast:(NSString *)msg {
+    if (!self.appcastWindow || !self.appcastToastLabel || msg.length == 0) return;
+    if (self.appcastToastCancelBlock) {
+        dispatch_block_cancel(self.appcastToastCancelBlock);
+        self.appcastToastCancelBlock = nil;
+    }
+    self.appcastToastLabel.stringValue = [NSString stringWithFormat:@"  %@  ", msg];
+    [self.appcastToastLabel sizeToFit];
+    NSSize sz = self.appcastToastLabel.frame.size;
+    CGFloat w = MAX(80.0, sz.width + 12.0);
+    CGFloat h = 23.0;
+    CGFloat cw = self.appcastVideoClipView.bounds.size.width;
+    self.appcastToastLabel.frame = NSMakeRect(floor((cw - w) * 0.5), 14.0, w, h);
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.16;
+        self.appcastToastLabel.animator.alphaValue = 1.0;
+    } completionHandler:nil];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t hideBlock = dispatch_block_create(0, ^{
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.24;
+            weakSelf.appcastToastLabel.animator.alphaValue = 0.0;
+        } completionHandler:nil];
+    });
+    self.appcastToastCancelBlock = hideBlock;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), hideBlock);
+}
+
+- (void)openAppCastWindowForPackage:(NSString *)pkg videoPort:(uint16_t)port width:(NSInteger)w height:(NSInteger)h {
+    NSString *label = [self labelForPackage:pkg];
+    BOOL reuseExistingWindow = (self.appcastWindow != nil && self.appcastSockFd < 0);
+    if (!reuseExistingWindow && self.appcastWindow != nil) {
+        [self closeAppCastWindowAndStopDaemon:NO];
+    }
+
+    [self ensureAppCastWindowForPackage:pkg label:label width:w height:h];
+    if (w > 0 && h > 0) {
+        self.appcastView.requestedWidth = w;
+        self.appcastView.requestedHeight = h;
+        self.appcastView.streamWidth = w;
+        self.appcastView.streamHeight = h;
+    }
     [self startAppCastVideoReaderOnPort:port];
 }
 
@@ -1044,20 +2824,143 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         close(self.appcastSockFd);
         self.appcastSockFd = -1;
     }
+    if (self.appcastToastCancelBlock) {
+        dispatch_block_cancel(self.appcastToastCancelBlock);
+        self.appcastToastCancelBlock = nil;
+    }
+    if (self.appcastResizeRevealBlock) {
+        dispatch_block_cancel(self.appcastResizeRevealBlock);
+        self.appcastResizeRevealBlock = nil;
+    }
+    [self.floatingPill hideAnimated:NO];
     if (self.appcastWindow) {
         self.appcastWindow.delegate = nil;
         [self.appcastWindow orderOut:nil];
         self.appcastWindow = nil;
     }
+    self.appcastOuterShell = nil;
+    self.appcastHeaderView = nil;
+    self.appcastHeaderTitle = nil;
+    self.appcastTopHoverStrip = nil;
+    self.appcastVideoClipView = nil;
     self.appcastView = nil;
+    self.appcastConnectingOverlay = nil;
+    self.appcastConnectingIcon = nil;
+    self.appcastConnectingSpinner = nil;
+    self.appcastControlsHint = nil;
+    self.appcastToastLabel = nil;
     self.appcastPackage = nil;
+    self.appcastAppLabel = nil;
+    self.appcastHovering = NO;
+    self.appcastFirstFrameReceived = NO;
+    self.appcastResizing = NO;
+    self.appcastLiveResizeInProgress = NO;
+    self.appcastWindowActive = NO;
+
     if (!self.loginWindow) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     }
+    [self refreshPopoverUI];
     if (notifyDaemon) {
         [self sendDaemonCommand:@{@"cmd": @"stop_appcast"}];
     }
 }
+
+#pragma mark - NSWindowDelegate (Stream & Login Windows)
+
+- (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object == self.loginWindow) {
+        [self closeGoogleSignInWindow];
+    } else if (notification.object == self.appcastWindow) {
+        [self closeAppCastWindowAndStopDaemon:YES];
+    }
+}
+
+- (void)windowDidMove:(NSNotification *)notification {
+    if (notification.object == self.appcastWindow) {
+        [self.floatingPill updatePositionForParent:self.appcastWindow];
+    }
+}
+
+- (void)windowDidResize:(NSNotification *)notification {
+    if (notification.object == self.appcastWindow) {
+        [self layoutAppCastVideoClipAnimated:NO];
+        [self.floatingPill updatePositionForParent:self.appcastWindow];
+    }
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (notification.object == self.appcastWindow) {
+        self.appcastWindowActive = YES;
+        [self updateFloatingPillVisibility];
+    }
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    if (notification.object == self.appcastWindow) {
+        self.appcastWindowActive = NO;
+        [self updateFloatingPillVisibility];
+    }
+}
+
+- (void)windowWillStartLiveResize:(NSNotification *)notification {
+    if (notification.object == self.appcastWindow && self.appcastFirstFrameReceived) {
+        if (self.appcastResizeRevealBlock) {
+            dispatch_block_cancel(self.appcastResizeRevealBlock);
+            self.appcastResizeRevealBlock = nil;
+        }
+        self.appcastLiveResizeInProgress = YES;
+        self.appcastResizing = YES;
+        self.appcastResizePrevW = self.appcastView.streamWidth;
+        self.appcastResizePrevH = self.appcastView.streamHeight;
+        // Resizing shows ONLY the centered app logo (no spinner)
+        [self showAppCastLoadingOverlayAnimated:YES showSpinner:NO];
+    }
+}
+
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+    if (notification.object == self.appcastWindow && self.appcastView && self.appcastWindow.contentView) {
+        self.appcastLiveResizeInProgress = NO;
+        // Use the full window bounds so resizing always fits edge-to-edge cleanly at any aspect ratio
+        NSSize sz = self.appcastWindow.contentView.bounds.size;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setDouble:sz.width forKey:kAppCastWinWDefaultsKey];
+        [ud setDouble:sz.height forKey:kAppCastWinHDefaultsKey];
+
+        int w = 848, h = 1440, dpi = 330;
+        [self computeStreamParamsForWindowSize:sz
+                                  backingScale:self.appcastWindow.backingScaleFactor
+                                      outWidth:&w
+                                     outHeight:&h
+                                        outDpi:&dpi];
+        self.appcastView.requestedWidth = w;
+        self.appcastView.requestedHeight = h;
+        [self sendDaemonCommand:@{
+            @"cmd": @"appcast_resize",
+            @"width": @(w),
+            @"height": @(h),
+            @"dpi": @(dpi)
+        }];
+
+        if (self.appcastResizing) {
+            BOOL sameSize = (w == self.appcastResizePrevW && h == self.appcastResizePrevH);
+            double fallbackDelay = sameSize ? 0.18 : 1.2;
+            __weak typeof(self) weakSelf = self;
+            dispatch_block_t reveal = dispatch_block_create(0, ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf && strongSelf.appcastResizing && !strongSelf.appcastLiveResizeInProgress) {
+                    [strongSelf hideAppCastLoadingOverlay];
+                }
+            });
+            self.appcastResizeRevealBlock = reveal;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fallbackDelay * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(),
+                           reveal);
+        }
+    }
+}
+
+#pragma mark - Hardware VideoToolbox Stream Reader
 
 - (void)startAppCastVideoReaderOnPort:(uint16_t)port {
     self.appcastReaderActive = YES;
@@ -1233,6 +3136,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                         [layer flush];
                     }
                     [layer enqueueSampleBuffer:sampleBuf];
+                    [strongSelf handleAppCastFrameRenderedWithWidth:fw height:fh];
                 }
                 CFRelease(sampleBuf);
             });
@@ -1249,7 +3153,38 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     });
 }
 
-#pragma mark - Menu Actions
+#pragma mark - Actions
+
+- (void)launchAppWithPackage:(NSString *)pkg label:(NSString *)label {
+    if (pkg.length == 0) return;
+
+    // Persist recents (top 4)
+    [self.recentPackages removeObject:pkg];
+    [self.recentPackages insertObject:pkg atIndex:0];
+    if (self.recentPackages.count > 4) {
+        [self.recentPackages removeObjectsInRange:NSMakeRange(4, self.recentPackages.count - 4)];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:self.recentPackages forKey:kRecentAppsDefaultsKey];
+
+    NSSize winSz = self.appcastWindow ? self.appcastWindow.contentView.bounds.size : [self preferredAppCastWindowSize];
+    CGFloat scale = self.appcastWindow ? self.appcastWindow.backingScaleFactor : [NSScreen mainScreen].backingScaleFactor;
+    int reqW = 848, reqH = 1440, reqDpi = 330;
+    [self computeStreamParamsForWindowSize:winSz backingScale:scale outWidth:&reqW outHeight:&reqH outDpi:&reqDpi];
+
+    BOOL alreadyStreaming = (self.appcastWindow != nil && self.appcastFirstFrameReceived);
+    [self ensureAppCastWindowForPackage:pkg label:label width:reqW height:reqH];
+    if (alreadyStreaming) {
+        [self showStreamToast:[NSString stringWithFormat:@"Switched to %@", label.length > 0 ? label : pkg]];
+    }
+
+    [self sendDaemonCommand:@{
+        @"cmd": @"start_appcast",
+        @"package_name": pkg,
+        @"width": @(reqW),
+        @"height": @(reqH),
+        @"dpi": @(reqDpi)
+    }];
+}
 
 - (void)onGoogleSignIn:(id)sender {
     (void)sender;
@@ -1354,18 +3289,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     [self sendDaemonCommand:@{@"cmd": @"list_apps"}];
 }
 
-- (void)onLaunchMirrorApp:(NSMenuItem *)sender {
-    NSString *pkg = sender.representedObject;
-    if (![pkg isKindOfClass:[NSString class]] || pkg.length == 0) return;
-    [self sendDaemonCommand:@{
-        @"cmd": @"start_appcast",
-        @"package_name": pkg,
-        @"width": @(864),
-        @"height": @(1920),
-        @"dpi": @(360)
-    }];
-}
-
 - (void)onStopAppcast:(id)sender {
     (void)sender;
     [self closeAppCastWindowAndStopDaemon:YES];
@@ -1381,6 +3304,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
     if (clip.length > 0) {
         [self sendDaemonCommand:@{@"cmd": @"appcast_clipboard", @"text": clip}];
+        [self showStreamToast:@"Clipboard sent"];
     }
 }
 
@@ -1404,9 +3328,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         macBridgePath = @"./bridge/RelayBridge";
     }
 
-    NSString *appSupport = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *dataDir = [appSupport stringByAppendingPathComponent:@"Relay"];
-
+    NSString *dataDir = relayDataDirPath();
     NSArray<NSString *> *daemonArgs = @[
         @"--data-dir", dataDir,
         @"--mac-bridge", macBridgePath,
@@ -1498,9 +3420,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             self.appcastAvailable = [ev[@"appcast_available"] boolValue];
             self.appcastActive = [ev[@"appcast_active"] boolValue];
             [self updateStatusIcon];
-            [self rebuildMenu];
+            [self updateAppCastHeaderTitle];
+            [self refreshPopoverUI];
 
-            // Auto-refresh FileProvider or auto-mount WebDAV fallback when DeviceLink connects!
             if (self.deviceLinkConnected && !wasConnected) {
                 if (self.fileProviderActive) {
                     [self signalFileProviderRoot];
@@ -1530,7 +3452,24 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             NSArray *apps = ev[@"apps"];
             if ([apps isKindOfClass:[NSArray class]]) {
                 self.phoneApps = apps;
-                [self rebuildMenu];
+                [self refreshPopoverUI];
+                [self requestMissingIconsForCurrentApps];
+            }
+        } else if ([etype isEqualToString:@"app_icon"]) {
+            NSString *pkg = [ev[@"package_name"] isKindOfClass:[NSString class]] ? ev[@"package_name"] : nil;
+            NSString *path = [ev[@"path"] isKindOfClass:[NSString class]] ? ev[@"path"] : nil;
+            if (pkg.length > 0 && path.length > 0) {
+                NSImage *raw = [[NSImage alloc] initWithContentsOfFile:path];
+                if (raw && raw.isValid && raw.size.width > 0) {
+                    NSImage *rounded = roundedAppIconFromImage(raw, 48.0);
+                    if (rounded) {
+                        self.appIconCache[pkg] = rounded;
+                        [self.popoverVC updateIconForPackage:pkg];
+                        if ([pkg isEqualToString:self.appcastPackage] && self.appcastConnectingIcon) {
+                            self.appcastConnectingIcon.image = rounded;
+                        }
+                    }
+                }
             }
         } else if ([etype isEqualToString:@"appcast_started"]) {
             NSString *pkg = [ev[@"package_name"] isKindOfClass:[NSString class]] ? ev[@"package_name"] : @"App";
@@ -1545,7 +3484,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         } else if ([etype isEqualToString:@"appcast_activity"]) {
             NSString *pkg = [ev[@"package_name"] isKindOfClass:[NSString class]] ? ev[@"package_name"] : @"";
             if (self.appcastWindow && pkg.length > 0) {
-                self.appcastWindow.title = [NSString stringWithFormat:@"%@ — %@", self.deviceName, pkg];
+                self.appcastPackage = pkg;
+                self.appcastAppLabel = [self labelForPackage:pkg];
+                self.appcastConnectingIcon.image = [self iconForPackage:pkg label:self.appcastAppLabel size:48.0];
+                [self updateAppCastHeaderTitle];
             }
         } else if ([etype isEqualToString:@"appcast_clipboard"]) {
             NSString *txt = [ev[@"text"] isKindOfClass:[NSString class]] ? ev[@"text"] : nil;
@@ -1556,7 +3498,11 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             }
         } else if ([etype isEqualToString:@"action_result"]) {
             BOOL ok = [ev[@"ok"] boolValue];
+            NSString *action = [ev[@"action"] isKindOfClass:[NSString class]] ? ev[@"action"] : @"";
             NSString *msg = ev[@"message"] ?: @"";
+            if (!ok && [action isEqualToString:@"start_appcast"] && !self.appcastFirstFrameReceived) {
+                [self closeAppCastWindowAndStopDaemon:NO];
+            }
             [self postLocalBanner:(ok ? self.deviceName : @"Relay Error") body:msg];
         } else if ([etype isEqualToString:@"log"]) {
             NSLog(@"[relay-daemon] %@", ev[@"message"]);

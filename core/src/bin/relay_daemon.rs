@@ -10,8 +10,9 @@
 use relay_core::appcast::{
     build_touch_frame, local_lan_ipv4, spawn_local_video_bridge, AppCastAppInfo,
     AppCastControlServer, AppCastControlTx, AppCastTouchChannel, EstablishOpenScreenRequest,
-    EstablishOpenScreenResponse, GetAppListRequest, GetAppListResponse, RemoteControlEvent,
-    TouchPointer, TouchTombstone, TriggerSetupFlowRequest, SETUP_FEATURE_APP_CAST,
+    EstablishOpenScreenResponse, GetAppListRequest, GetAppListResponse, GetIconRequest,
+    GetIconResponse, RemoteControlEvent, TouchPointer, TouchTombstone, TriggerSetupFlowRequest,
+    SETUP_FEATURE_APP_CAST,
 };
 use relay_core::attestation::Keybox;
 use relay_core::devicelink::{
@@ -20,8 +21,8 @@ use relay_core::devicelink::{
 };
 use relay_core::openscreen::{run_openscreen_receiver, AppCastVideoFrame};
 use relay_core::dtdi::{
-    build_app_channel_message, build_devicelink_wakeup_message, decode_dtdi_message, dtdi_message,
-    unwrap_channel_payload, PACKAGE_AMBIENT_STREAMING,
+    build_app_channel_message, build_channel_message_typed, build_devicelink_wakeup_message,
+    decode_dtdi_message, dtdi_message, unwrap_channel_payload, PACKAGE_AMBIENT_STREAMING,
 };
 use relay_core::google_auth::{
     exchange_oauth_token, generate_android_id, sync_nearby_presence, write_secret_file,
@@ -103,6 +104,9 @@ enum DaemonCommand {
     ClearKeybox,
     TriggerAppcastSetup,
     ListApps,
+    FetchIcons {
+        packages: Vec<String>,
+    },
     StartAppcast {
         package_name: String,
         width: Option<i32>,
@@ -188,6 +192,10 @@ enum DaemonEvent {
     AppList {
         apps: Vec<AppCastAppInfo>,
     },
+    AppIcon {
+        package_name: String,
+        path: String,
+    },
     AppcastStarted {
         package_name: String,
         video_port: u16,
@@ -223,10 +231,34 @@ fn emit_json<T: Serialize>(v: &T) {
     }
 }
 
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<fs::File>> = std::sync::OnceLock::new();
+
+fn init_log_file(data_dir: &std::path::Path) {
+    let _ = fs::create_dir_all(data_dir);
+    let path = data_dir.join("relay.log");
+    if let Ok(f) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        let _ = LOG_FILE.set(std::sync::Mutex::new(f));
+    }
+}
+
 fn log_msg(msg: impl Into<String>) {
-    emit_json(&DaemonEvent::Log {
-        message: msg.into(),
-    });
+    let s = msg.into();
+    if let Some(lock) = LOG_FILE.get() {
+        if let Ok(mut f) = lock.lock() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{ts}] {s}");
+            let _ = f.flush();
+        }
+    }
+    emit_json(&DaemonEvent::Log { message: s });
 }
 
 #[derive(Default)]
@@ -302,6 +334,10 @@ enum AppCastRpc {
     GetAppList {
         reply: oneshot::Sender<Result<Vec<AppCastAppInfo>, String>>,
     },
+    GetIcon {
+        package_name: String,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
     EstablishOpenScreen {
         req: EstablishOpenScreenRequest,
         reply: oneshot::Sender<Result<EstablishOpenScreenResponse, String>>,
@@ -311,6 +347,7 @@ enum AppCastRpc {
 enum PendingAppCastRpc {
     TriggerSetup(oneshot::Sender<Result<(), String>>),
     GetAppList(oneshot::Sender<Result<Vec<AppCastAppInfo>, String>>),
+    GetIcon(oneshot::Sender<Result<Vec<u8>, String>>),
     EstablishOpenScreen(oneshot::Sender<Result<EstablishOpenScreenResponse, String>>),
 }
 
@@ -1757,6 +1794,22 @@ async fn run_devicelink_session(
                             }
                         }
                     }
+                    AppCastRpc::GetIcon { package_name, reply } => {
+                        let req = GetIconRequest {
+                            package_name: Some(package_name),
+                        };
+                        let (rid, pkt) = dl_session.build_unary_request(
+                            SERVICE_APP_CAST,
+                            "GetIcon",
+                            req.encode_to_vec(),
+                        );
+                        appcast_pending.insert(rid, PendingAppCastRpc::GetIcon(reply));
+                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     AppCastRpc::EstablishOpenScreen { req, reply } => {
                         let (rid, pkt) = dl_session.build_unary_request(
                             SERVICE_APP_CAST,
@@ -1833,9 +1886,26 @@ async fn run_devicelink_session(
                             let Some(dtdi_message::Content::Payload(payload)) = dmsg.content else {
                                 continue;
                             };
-                            let inner_dl = match dl_reassembler.push(&payload) {
-                                Ok((Some(full_dl), _)) => full_dl,
-                                Ok((None, _)) => continue,
+                            let inner_dl = match dl_reassembler.push_with_flow_control(&payload) {
+                                Ok((maybe_full, _, maybe_grant)) => {
+                                    if let Some(grant_wire) = maybe_grant {
+                                        let wrapped = build_channel_message_typed(
+                                            PACKAGE_AMBIENT_STREAMING,
+                                            &dtdi_channel_uuid,
+                                            2,
+                                            grant_wire,
+                                        );
+                                        next_payload_id += 1;
+                                        for frame in build_bytes_payload_frames(next_payload_id, &wrapped) {
+                                            let enc = d2d.encrypt_message(&frame.encode_to_vec());
+                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                        }
+                                    }
+                                    match maybe_full {
+                                        Some(full_dl) => full_dl,
+                                        None => continue,
+                                    }
+                                }
                                 Err(_) => unwrap_channel_payload(&payload).unwrap_or(payload),
                             };
                             let Ok(Some(ev)) = dl_session.handle_incoming(&inner_dl) else {
@@ -1935,6 +2005,9 @@ async fn run_devicelink_session(
                                             PendingAppCastRpc::GetAppList(tx) => {
                                                 let _ = tx.send(Err(err));
                                             }
+                                            PendingAppCastRpc::GetIcon(tx) => {
+                                                let _ = tx.send(Err(err));
+                                            }
                                             PendingAppCastRpc::EstablishOpenScreen(tx) => {
                                                 let _ = tx.send(Err(err));
                                             }
@@ -1998,6 +2071,16 @@ async fn run_devicelink_session(
                                                     }
                                                     Err(e) => {
                                                         let _ = tx.send(Err(format!("GetAppList decode: {e}")));
+                                                    }
+                                                }
+                                            }
+                                            PendingAppCastRpc::GetIcon(tx) => {
+                                                match GetIconResponse::decode(data.as_slice()) {
+                                                    Ok(resp) => {
+                                                        let _ = tx.send(Ok(resp.icon_png.unwrap_or_default()));
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(Err(format!("GetIcon decode: {e}")));
                                                     }
                                                 }
                                             }
@@ -2141,6 +2224,9 @@ async fn run_devicelink_session(
                 let _ = tx.send(Err("DeviceLink disconnected".into()));
             }
             PendingAppCastRpc::GetAppList(tx) => {
+                let _ = tx.send(Err("DeviceLink disconnected".into()));
+            }
+            PendingAppCastRpc::GetIcon(tx) => {
                 let _ = tx.send(Err("DeviceLink disconnected".into()));
             }
             PendingAppCastRpc::EstablishOpenScreen(tx) => {
@@ -2359,6 +2445,7 @@ async fn main() {
         .find(|w| w[0] == "--data-dir")
         .map(|w| PathBuf::from(&w[1]))
         .unwrap_or_else(default_data_dir);
+    init_log_file(&data_dir);
     let mac_bridge = args
         .windows(2)
         .find(|w| w[0] == "--mac-bridge")
@@ -2842,6 +2929,69 @@ async fn main() {
                                 }),
                             }
                         }
+                    }
+                    DaemonCommand::FetchIcons { packages } => {
+                        let rpc_tx = appcast_rpc_tx.clone();
+                        let icons_dir = data_dir.join("icons");
+                        let st_clone = state.clone();
+                        tokio::spawn(async move {
+                            let _ = fs::create_dir_all(&icons_dir);
+                            for pkg in packages {
+                                if !st_clone.lock().await.appcast_available {
+                                    break;
+                                }
+                                let safe_name: String = pkg
+                                    .chars()
+                                    .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
+                                    .collect();
+                                if safe_name.is_empty() {
+                                    continue;
+                                }
+                                let dest = icons_dir.join(format!("{safe_name}.png"));
+                                if dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+                                    emit_json(&DaemonEvent::AppIcon {
+                                        package_name: pkg,
+                                        path: dest.to_string_lossy().into_owned(),
+                                    });
+                                    continue;
+                                }
+                                let (tx, rx) = oneshot::channel();
+                                if rpc_tx
+                                    .send(AppCastRpc::GetIcon {
+                                        package_name: pkg.clone(),
+                                        reply: tx,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                                    Ok(Ok(Ok(bytes))) => {
+                                        if bytes.len() > 64 && fs::write(&dest, &bytes).is_ok() {
+                                            log_msg(format!("GetIcon({pkg}) ok: {} bytes", bytes.len()));
+                                            emit_json(&DaemonEvent::AppIcon {
+                                                package_name: pkg,
+                                                path: dest.to_string_lossy().into_owned(),
+                                            });
+                                        } else {
+                                            log_msg(format!("GetIcon({pkg}) empty/short: {} bytes", bytes.len()));
+                                        }
+                                    }
+                                    Ok(Ok(Err(e))) => {
+                                        log_msg(format!("GetIcon({pkg}) err: {e}"));
+                                    }
+                                    Ok(Err(_)) => {
+                                        log_msg(format!("GetIcon({pkg}) channel closed"));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        log_msg(format!("GetIcon({pkg}) timed out (5s)"));
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                        });
                     }
                     DaemonCommand::StartAppcast {
                         package_name,

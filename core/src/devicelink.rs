@@ -32,13 +32,14 @@ pub enum DeviceType {
     Xr = 3,
 }
 
-/// Outer DTDI framing envelope used by `com.google.ambient.streaming` on `DeviceLink` channels:
+/// Outer DTDI framing envelope (`lqy.java`) used by `com.google.ambient.streaming` on `DeviceLink` channels:
 /// - `tag 1`: unchunked `DeviceLinkPacket` bytes (for packets <= 4096 bytes)
-/// - `tag 2`: chunked `DeviceLinkPacket` fragment (`4096`-byte chunks for larger packets like
-///   `NotificationSyncEvent` batches with PNG icons)
+/// - `tag 2`: chunked `DeviceLinkPacket` fragment (`4096`-byte chunks for larger packets)
+/// - `tag 3`: backpressure flow-control credit grant (`lqb.java`, `credits = 50`; required every ~40
+///   received `tag 1`/`tag 2` envelopes or the phone's `lrn.java` outbound flow suspends permanently!)
 #[derive(Clone, PartialEq, Message)]
 pub struct DeviceLinkWireEnvelope {
-    #[prost(oneof = "device_link_wire_envelope::Payload", tags = "1, 2")]
+    #[prost(oneof = "device_link_wire_envelope::Payload", tags = "1, 2, 3")]
     pub payload: Option<device_link_wire_envelope::Payload>,
 }
 
@@ -50,6 +51,28 @@ pub mod device_link_wire_envelope {
         Single(Vec<u8>),
         #[prost(message, tag = "2")]
         Chunk(DeviceLinkChunk),
+        #[prost(message, tag = "3")]
+        Backpressure(DeviceLinkBackpressure),
+    }
+}
+
+/// `lqb.java`: DeviceLink backpressure flow-control credit grant (`tag 3` of `lqy`).
+#[derive(Clone, PartialEq, Message)]
+pub struct DeviceLinkBackpressure {
+    #[prost(int32, optional, tag = "1")]
+    pub credits: Option<i32>,
+}
+
+impl DeviceLinkWireEnvelope {
+    /// Build `lrt.b`: grant `credits` (normally `50`) outbound envelopes to the remote peer.
+    pub fn backpressure(credits: i32) -> Self {
+        Self {
+            payload: Some(device_link_wire_envelope::Payload::Backpressure(
+                DeviceLinkBackpressure {
+                    credits: Some(credits),
+                },
+            )),
+        }
     }
 }
 
@@ -64,23 +87,45 @@ pub struct DeviceLinkChunk {
     pub is_last: Option<i32>,
 }
 
-/// Reassembles 4096-byte `DeviceLinkChunk` frames into full `DeviceLinkPacket` byte buffers.
-#[derive(Default)]
+/// Reassembles 4096-byte `DeviceLinkChunk` frames into full `DeviceLinkPacket` byte buffers
+/// AND tracks `lrb.java` credit-based flow control (initial window 50, replenish +50 when < 10).
 pub struct DeviceLinkChunkReassembler {
     buffers: HashMap<i64, Vec<u8>>,
+    rx_credits: i32,
+}
+
+impl Default for DeviceLinkChunkReassembler {
+    fn default() -> Self {
+        Self {
+            buffers: HashMap::new(),
+            rx_credits: 50,
+        }
+    }
 }
 
 impl DeviceLinkChunkReassembler {
     /// Push a raw DTDI `com.google.ambient.streaming` channel payload (`DeviceLinkWireEnvelope`).
-    /// Returns `Ok(Some(packet_bytes))` when a complete `DeviceLinkPacket` is ready,
-    /// or `Ok(None)` when waiting for more chunks.
-    pub fn push(
+    /// Returns `(maybe_complete_packet, maybe_chunk_meta, maybe_backpressure_grant_bytes)`.
+    pub fn push_with_flow_control(
         &mut self,
         raw: &[u8],
-    ) -> Result<(Option<Vec<u8>>, Option<(i64, usize, bool)>), DeviceLinkError> {
+    ) -> Result<(Option<Vec<u8>>, Option<(i64, usize, bool)>, Option<Vec<u8>>), DeviceLinkError> {
         let env = DeviceLinkWireEnvelope::decode(raw)?;
+        let mut grant_bytes = None;
+        if !matches!(
+            env.payload,
+            Some(device_link_wire_envelope::Payload::Backpressure(_)) | None
+        ) {
+            self.rx_credits -= 1;
+            if self.rx_credits < 10 {
+                self.rx_credits += 50;
+                grant_bytes = Some(DeviceLinkWireEnvelope::backpressure(50).encode_to_vec());
+            }
+        }
         match env.payload {
-            Some(device_link_wire_envelope::Payload::Single(bytes)) => Ok((Some(bytes), None)),
+            Some(device_link_wire_envelope::Payload::Single(bytes)) => {
+                Ok((Some(bytes), None, grant_bytes))
+            }
             Some(device_link_wire_envelope::Payload::Chunk(chunk)) => {
                 let id = chunk.message_id.unwrap_or(0);
                 let data = chunk.data.unwrap_or_default();
@@ -90,13 +135,26 @@ impl DeviceLinkChunkReassembler {
                 buf.extend_from_slice(&data);
                 if is_last {
                     let full = self.buffers.remove(&id).unwrap_or_default();
-                    Ok((Some(full), Some((id, chunk_len, true))))
+                    Ok((Some(full), Some((id, chunk_len, true)), grant_bytes))
                 } else {
-                    Ok((None, Some((id, chunk_len, false))))
+                    Ok((None, Some((id, chunk_len, false)), grant_bytes))
                 }
             }
-            None => Ok((None, None)),
+            Some(device_link_wire_envelope::Payload::Backpressure(_)) | None => {
+                Ok((None, None, None))
+            }
         }
+    }
+
+    /// Push a raw DTDI `com.google.ambient.streaming` channel payload (`DeviceLinkWireEnvelope`).
+    /// Returns `Ok(Some(packet_bytes))` when a complete `DeviceLinkPacket` is ready,
+    /// or `Ok(None)` when waiting for more chunks.
+    pub fn push(
+        &mut self,
+        raw: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Option<(i64, usize, bool)>), DeviceLinkError> {
+        let (pkt, meta, _) = self.push_with_flow_control(raw)?;
+        Ok((pkt, meta))
     }
 }
 
