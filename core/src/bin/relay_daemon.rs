@@ -2870,6 +2870,11 @@ async fn main() {
                                 extra: Vec::new(),
                             };
 
+                            log_msg(format!(
+                                "Starting AppCast listeners on {local_ip_str} (video_udp={video_udp_port}, ctrl_tcp={}, touch_udp={})",
+                                ctrl_srv.local_port, touch_chan.local_port
+                            ));
+
                             let (rpc_tx, rpc_rx) = oneshot::channel();
                             appcast_rpc_tx
                                 .send(AppCastRpc::EstablishOpenScreen {
@@ -2879,10 +2884,31 @@ async fn main() {
                                 .await
                                 .map_err(|_| "DeviceLink RPC channel closed".to_string())?;
 
-                            let resp = tokio::time::timeout(Duration::from_secs(15), rpc_rx)
-                                .await
-                                .map_err(|_| "Timed out waiting for EstablishOpenScreenConnection".to_string())?
-                                .map_err(|_| "EstablishOpenScreenConnection dropped".to_string())??;
+                            // IMPORTANT (`ktf.java:36`, `kts.java:24`): The phone connects to our
+                            // TCP control socket and completes the UDP_EMISSARY handshake *during*
+                            // EstablishOpenScreenConnection before returning the RPC response!
+                            // Validate non-empty response inside `rpc_fut` so an immediate empty `kdl`
+                            // failure from the phone cancels `accept()` immediately instead of timing out.
+                            let rpc_fut = async {
+                                let resp = tokio::time::timeout(Duration::from_secs(15), rpc_rx)
+                                    .await
+                                    .map_err(|_| "Timed out waiting for EstablishOpenScreenConnection".to_string())?
+                                    .map_err(|_| "EstablishOpenScreenConnection dropped".to_string())??;
+                                let sip = resp.sender_ip.as_deref().unwrap_or("");
+                                let sport = resp.sender_udp_port.unwrap_or(0);
+                                if sip.is_empty() || sport <= 0 {
+                                    return Err(
+                                        "Phone returned empty OpenScreen sender endpoint (check firewall or approve App Mirroring setup on phone)".into(),
+                                    );
+                                }
+                                Ok::<EstablishOpenScreenResponse, String>(resp)
+                            };
+
+                            let (resp, mut ctrl_conn, touch_peer) = tokio::try_join!(
+                                rpc_fut,
+                                ctrl_srv.accept(),
+                                touch_chan.wait_handshake(),
+                            )?;
 
                             let sender_ip_str = resp.sender_ip.unwrap_or_default();
                             let sender_port = resp.sender_udp_port.unwrap_or(0) as u16;
@@ -2891,25 +2917,13 @@ async fn main() {
                                 .selected_codec
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "video/avc".to_string());
-                            if sender_ip_str.is_empty() || sender_port == 0 {
-                                return Err(
-                                    "Phone returned empty OpenScreen sender endpoint (approve App Mirroring setup on phone first)".into(),
-                                );
-                            }
                             let sender_ip: std::net::IpAddr = sender_ip_str
                                 .parse()
                                 .map_err(|e| format!("Invalid sender IP {sender_ip_str}: {e}"))?;
                             let sender_addr = std::net::SocketAddr::new(sender_ip, sender_port);
                             log_msg(format!(
-                                "OpenScreen established: sender={sender_addr} base_ssrc={base_ssrc} codec={selected_codec} local={local_ip_str}:{video_udp_port}"
+                                "OpenScreen established: sender={sender_addr} base_ssrc={base_ssrc} codec={selected_codec} local={local_ip_str}:{video_udp_port} touch_peer={touch_peer}"
                             ));
-
-                            // Accept encrypted TCP control & UDP_EMISSARY touch handshake concurrently
-                            let (mut ctrl_conn, touch_peer) = tokio::try_join!(
-                                ctrl_srv.accept(),
-                                touch_chan.wait_handshake(),
-                            )?;
-                            log_msg(format!("AppCast control TCP & UDP touch ({touch_peer}) ready"));
 
                             let ctrl_tx = ctrl_conn.tx_handle();
                             ctrl_tx.launch_app(&package_name).await?;
