@@ -11,6 +11,8 @@ use thiserror::Error;
 pub const SERVICE_NOTIFICATION_SYNC: &str = "NotificationSyncRpcService";
 pub const SERVICE_COMPANION_TRANSPORT: &str = "CompanionTransportService";
 pub const SERVICE_QUICK_ACCESS: &str = "QuickAccessService";
+pub const SERVICE_APP_CAST: &str = "AppCastService";
+pub const SERVICE_MULTIDEVICE_SYNC_SETUP: &str = "MultideviceSyncSetupService";
 
 #[derive(Debug, Error)]
 pub enum DeviceLinkError {
@@ -377,6 +379,19 @@ impl DeviceLinkSession {
             })),
         };
         vec![meta, services]
+    }
+
+    /// Build a `DeviceLinkControl.AttestationInfo` packet carrying DER-encoded X.509 certificates
+    /// in leaf-to-root order (`[leaf, cert0, ..., root]`), answering the remote peer's
+    /// `DeviceMetadata.attestation_challenge` (`loj.java` / `wmg.java`).
+    pub fn build_attestation_info(cert_chain_der: Vec<Vec<u8>>) -> DeviceLinkPacket {
+        DeviceLinkPacket {
+            body: Some(device_link_packet::Body::Control(DeviceLinkControl {
+                kind: Some(device_link_control::Kind::AttestationInfo(AttestationInfo {
+                    cert_chain: cert_chain_der,
+                })),
+            })),
+        }
     }
 
     pub fn build_unary_request(

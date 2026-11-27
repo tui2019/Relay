@@ -7,10 +7,18 @@
 //!    - Live Notification Sync (`NotificationSyncRpcService`: stream + Dismiss + Quick Reply)
 //!    - Live `/sdcard` WebDAV Finder mount (`QuickAccessService` -> `http://127.0.0.1:<port>/`)
 
-use relay_core::devicelink::{
-    DeviceLinkChunkReassembler, DeviceLinkEvent, DeviceLinkSession, SERVICE_NOTIFICATION_SYNC,
-    SERVICE_QUICK_ACCESS,
+use relay_core::appcast::{
+    build_touch_frame, local_lan_ipv4, spawn_local_video_bridge, AppCastAppInfo,
+    AppCastControlServer, AppCastControlTx, AppCastTouchChannel, EstablishOpenScreenRequest,
+    EstablishOpenScreenResponse, GetAppListRequest, GetAppListResponse, RemoteControlEvent,
+    TouchPointer, TouchTombstone, TriggerSetupFlowRequest, SETUP_FEATURE_APP_CAST,
 };
+use relay_core::attestation::Keybox;
+use relay_core::devicelink::{
+    DeviceLinkChunkReassembler, DeviceLinkEvent, DeviceLinkSession, SERVICE_APP_CAST,
+    SERVICE_MULTIDEVICE_SYNC_SETUP, SERVICE_NOTIFICATION_SYNC, SERVICE_QUICK_ACCESS,
+};
+use relay_core::openscreen::{run_openscreen_receiver, AppCastVideoFrame};
 use relay_core::dtdi::{
     build_app_channel_message, build_devicelink_wakeup_message, decode_dtdi_message, dtdi_message,
     unwrap_channel_payload, PACKAGE_AMBIENT_STREAMING,
@@ -89,6 +97,39 @@ enum DaemonCommand {
     },
     SyncCredentials,
     GoogleSignOut,
+    ImportKeybox {
+        path: String,
+    },
+    ClearKeybox,
+    TriggerAppcastSetup,
+    ListApps,
+    StartAppcast {
+        package_name: String,
+        width: Option<i32>,
+        height: Option<i32>,
+        dpi: Option<i32>,
+    },
+    StopAppcast,
+    AppcastTouch {
+        action: String,
+        x: f32,
+        y: f32,
+        view_width: f32,
+        view_height: f32,
+    },
+    AppcastKey {
+        keycode: i32,
+        action: i32,
+    },
+    AppcastBack,
+    AppcastResize {
+        width: i32,
+        height: i32,
+        dpi: i32,
+    },
+    AppcastClipboard {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +152,11 @@ struct StatusSnapshot {
     account_email: Option<String>,
     credential_count: usize,
     last_sync_unix: Option<u64>,
+    keybox_loaded: bool,
+    keybox_summary: Option<String>,
+    attestation_sent: bool,
+    appcast_available: bool,
+    appcast_active: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,6 +174,26 @@ enum DaemonEvent {
     },
     NotificationRemoved {
         keys: Vec<String>,
+    },
+    AppList {
+        apps: Vec<AppCastAppInfo>,
+    },
+    AppcastStarted {
+        package_name: String,
+        video_port: u16,
+        codec: String,
+        width: i32,
+        height: i32,
+    },
+    AppcastStopped {
+        reason: String,
+    },
+    AppcastActivity {
+        package_name: String,
+        class_name: String,
+    },
+    AppcastClipboard {
+        text: String,
     },
     ActionResult {
         action: String,
@@ -177,6 +243,12 @@ struct SharedState {
     account_email: Option<String>,
     credential_count: usize,
     last_sync_unix: Option<u64>,
+    keybox_loaded: bool,
+    keybox_summary: Option<String>,
+    attestation_sent: bool,
+    appcast_available: bool,
+    appcast_active: bool,
+    peer_lan_addr: Option<std::net::SocketAddr>,
 }
 
 impl SharedState {
@@ -204,8 +276,65 @@ impl SharedState {
             account_email: self.account_email.clone(),
             credential_count: self.credential_count,
             last_sync_unix: self.last_sync_unix,
+            keybox_loaded: self.keybox_loaded,
+            keybox_summary: self.keybox_summary.clone(),
+            attestation_sent: self.attestation_sent,
+            appcast_available: self.appcast_available,
+            appcast_active: self.appcast_active,
         });
     }
+}
+
+enum AppCastRpc {
+    TriggerSetup {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    GetAppList {
+        reply: oneshot::Sender<Result<Vec<AppCastAppInfo>, String>>,
+    },
+    EstablishOpenScreen {
+        req: EstablishOpenScreenRequest,
+        reply: oneshot::Sender<Result<EstablishOpenScreenResponse, String>>,
+    },
+}
+
+enum PendingAppCastRpc {
+    TriggerSetup(oneshot::Sender<Result<(), String>>),
+    GetAppList(oneshot::Sender<Result<Vec<AppCastAppInfo>, String>>),
+    EstablishOpenScreen(oneshot::Sender<Result<EstablishOpenScreenResponse, String>>),
+}
+
+struct ActiveAppCast {
+    control_tx: AppCastControlTx,
+    touch: Arc<AppCastTouchChannel>,
+    stop_openscreen: Option<oneshot::Sender<()>>,
+    video_bridge_task: tokio::task::JoinHandle<()>,
+    control_rx_task: tokio::task::JoinHandle<()>,
+    openscreen_task: tokio::task::JoinHandle<()>,
+    touch_seq: i64,
+    next_stream_id: i32,
+    active_pointer: Option<(i32, f32, f32)>, // (stream_id, down_x, down_y)
+}
+
+impl ActiveAppCast {
+    fn shutdown(mut self) {
+        if let Some(tx) = self.stop_openscreen.take() {
+            let _ = tx.send(());
+        }
+        self.openscreen_task.abort();
+        self.video_bridge_task.abort();
+        self.control_rx_task.abort();
+    }
+}
+
+fn format_keybox_summary(kb: &Keybox) -> String {
+    let s = kb.summary();
+    let root_tag = if s.has_google_root {
+        "Google Root"
+    } else {
+        "Custom Root"
+    };
+    format!("{} ({} certs, {})", s.algorithm, s.cert_count, root_tag)
 }
 
 enum NotifAction {
@@ -1132,8 +1261,10 @@ async fn run_devicelink_session(
     state: Arc<Mutex<SharedState>>,
     dl_connected: Arc<AtomicBool>,
     ble_lock: Arc<Mutex<()>>,
+    keybox_slot: Arc<RwLock<Option<Arc<Keybox>>>>,
     qa_rx: &mut mpsc::Receiver<QuickAccessRpc>,
     notif_rx: &mut mpsc::Receiver<NotifAction>,
+    appcast_rpc_rx: &mut mpsc::Receiver<AppCastRpc>,
     cancel_rx: &mut mpsc::Receiver<()>,
     did_connect_tcp: &mut bool,
 ) -> Result<(), String> {
@@ -1349,6 +1480,7 @@ async fn run_devicelink_session(
     let _ = conn.child.kill().await; // BLE is now 100% free!
     drop(ble_guard);
     let tcp = tcp.ok_or("No WIFI_LAN upgrade received (phone not on same Wi-Fi LAN?)")?;
+    let peer_lan_addr = tcp.peer_addr().ok();
     *did_connect_tcp = true;
 
     // Split TCP into dedicated cancel-safe reader task + writer half!
@@ -1400,13 +1532,18 @@ async fn run_devicelink_session(
     {
         let mut st = state.lock().await;
         st.devicelink_connected = true;
+        st.attestation_sent = false;
+        st.appcast_available = false;
+        st.peer_lan_addr = peer_lan_addr;
         st.emit_status();
     }
     log_msg("DeviceLink connected over Wi-Fi LAN TCP; waiting for remote services...");
 
     let mut payload_bufs: HashMap<i64, Vec<u8>> = HashMap::new();
     let mut notif_req_id: Option<i64> = None;
+    let mut auto_apps_req_id: Option<i64> = None;
     let mut qa_pending: HashMap<i64, PendingQaRpc> = HashMap::new();
+    let mut appcast_pending: HashMap<i64, PendingAppCastRpc> = HashMap::new();
     let mut keepalive_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(15),
         Duration::from_secs(15),
@@ -1572,6 +1709,52 @@ async fn run_devicelink_session(
                     }
                 }
             }
+            Some(ac_rpc) = appcast_rpc_rx.recv() => {
+                match ac_rpc {
+                    AppCastRpc::TriggerSetup { reply } => {
+                        let req = TriggerSetupFlowRequest {
+                            feature: Some(SETUP_FEATURE_APP_CAST),
+                        };
+                        let (rid, pkt) = dl_session.build_unary_request(
+                            SERVICE_MULTIDEVICE_SYNC_SETUP,
+                            "TriggerSetupFlow",
+                            req.encode_to_vec(),
+                        );
+                        appcast_pending.insert(rid, PendingAppCastRpc::TriggerSetup(reply));
+                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    AppCastRpc::GetAppList { reply } => {
+                        let (rid, pkt) = dl_session.build_unary_request(
+                            SERVICE_APP_CAST,
+                            "GetAppList",
+                            GetAppListRequest {}.encode_to_vec(),
+                        );
+                        appcast_pending.insert(rid, PendingAppCastRpc::GetAppList(reply));
+                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    AppCastRpc::EstablishOpenScreen { req, reply } => {
+                        let (rid, pkt) = dl_session.build_unary_request(
+                            SERVICE_APP_CAST,
+                            "EstablishOpenScreenConnection",
+                            req.encode_to_vec(),
+                        );
+                        appcast_pending.insert(rid, PendingAppCastRpc::EstablishOpenScreen(reply));
+                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             Some(act) = notif_rx.recv() => {
                 let inner = match act {
                     NotifAction::Dismiss { key } => build_dismiss(&key),
@@ -1639,10 +1822,75 @@ async fn run_devicelink_session(
                                 continue;
                             };
                             match ev {
+                                DeviceLinkEvent::RemoteMetadata(meta) => {
+                                    log_msg(format!(
+                                        "Remote DeviceMetadata: id={:?} type={:?} os={:?} challenge_len={}",
+                                        meta.device_id,
+                                        meta.device_type,
+                                        meta.os_version,
+                                        meta.attestation_challenge.as_ref().map(|c| c.len()).unwrap_or(0)
+                                    ));
+                                    if let Some(challenge) = meta.attestation_challenge.filter(|c| !c.is_empty()) {
+                                        let kb_opt = keybox_slot.read().await.clone();
+                                        if let Some(kb) = kb_opt {
+                                            match kb.mint_attestation_chain(&challenge) {
+                                                Ok(chain) => {
+                                                    let n = chain.len();
+                                                    let att_pkt = DeviceLinkSession::build_attestation_info(chain);
+                                                    let mut ok = true;
+                                                    for enc in send_dl(&mut d2d, &mut next_payload_id, att_pkt) {
+                                                        if let Err(e) = write_framed_half(&mut tcp_write, &enc).await {
+                                                            log_msg(format!("Failed sending AttestationInfo: {e}"));
+                                                            ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if ok {
+                                                        log_msg(format!(
+                                                            "Sent Android Key Attestation chain ({n} certs, {}) for {}-byte challenge",
+                                                            format_keybox_summary(&kb),
+                                                            challenge.len()
+                                                        ));
+                                                        let mut st = state.lock().await;
+                                                        st.attestation_sent = true;
+                                                        st.emit_status();
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    log_msg(format!("Keybox attestation minting failed: {e}"));
+                                                }
+                                            }
+                                        } else {
+                                            log_msg("Phone sent attestation challenge, but no keybox.xml is loaded (import one to unlock AppCastService)");
+                                        }
+                                    }
+                                }
                                 DeviceLinkEvent::RemoteServices(svcs) => {
                                     let has_qa = svcs.iter().any(|s| s == SERVICE_QUICK_ACCESS);
+                                    let has_appcast = svcs.iter().any(|s| s == SERVICE_APP_CAST);
                                     dl_connected.store(has_qa, Ordering::Relaxed);
-                                    log_msg(format!("Remote DeviceLink services: {:?} (quick_access={has_qa})", svcs));
+                                    log_msg(format!(
+                                        "Remote DeviceLink services: {:?} (quick_access={has_qa}, appcast={has_appcast})",
+                                        svcs
+                                    ));
+                                    {
+                                        let mut st = state.lock().await;
+                                        if st.appcast_available != has_appcast {
+                                            st.appcast_available = has_appcast;
+                                            st.emit_status();
+                                        }
+                                    }
+                                    if has_appcast && auto_apps_req_id.is_none() {
+                                        let (rid, pkt) = dl_session.build_unary_request(
+                                            SERVICE_APP_CAST,
+                                            "GetAppList",
+                                            GetAppListRequest {}.encode_to_vec(),
+                                        );
+                                        auto_apps_req_id = Some(rid);
+                                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                        }
+                                    }
                                     if svcs.iter().any(|s| s == SERVICE_NOTIFICATION_SYNC) && notif_req_id.is_none() {
                                         let (rid, pkt) = dl_session.build_unary_request(
                                             SERVICE_NOTIFICATION_SYNC,
@@ -1658,6 +1906,20 @@ async fn run_devicelink_session(
                                 }
                                 DeviceLinkEvent::Cancelled { request_id, reason } => {
                                     log_msg(format!("DeviceLink RPC {request_id} cancelled: {reason}"));
+                                    if let Some(pending) = appcast_pending.remove(&request_id) {
+                                        let err = format!("DeviceLink cancelled: {reason}");
+                                        match pending {
+                                            PendingAppCastRpc::TriggerSetup(tx) => {
+                                                let _ = tx.send(Err(err));
+                                            }
+                                            PendingAppCastRpc::GetAppList(tx) => {
+                                                let _ = tx.send(Err(err));
+                                            }
+                                            PendingAppCastRpc::EstablishOpenScreen(tx) => {
+                                                let _ = tx.send(Err(err));
+                                            }
+                                        }
+                                    }
                                     if let Some(pending) = qa_pending.remove(&request_id) {
                                         let err = format!("DeviceLink cancelled: {reason}");
                                         match pending {
@@ -1678,7 +1940,59 @@ async fn run_devicelink_session(
                                     }
                                 }
                                 DeviceLinkEvent::ResponsePayload { request_id, data, is_stream_end } => {
-                                    if Some(request_id) == notif_req_id && !data.is_empty() {
+                                    if Some(request_id) == auto_apps_req_id && !data.is_empty() {
+                                        if let Ok(resp) = GetAppListResponse::decode(data.as_slice()) {
+                                            let mut apps = resp.apps;
+                                            apps.sort_by(|a, b| {
+                                                a.label
+                                                    .as_deref()
+                                                    .unwrap_or("")
+                                                    .to_ascii_lowercase()
+                                                    .cmp(&b.label.as_deref().unwrap_or("").to_ascii_lowercase())
+                                            });
+                                            log_msg(format!("AppCastService.GetAppList returned {} apps", apps.len()));
+                                            emit_json(&DaemonEvent::AppList { apps });
+                                        }
+                                    } else if let Some(pending) = appcast_pending.remove(&request_id) {
+                                        match pending {
+                                            PendingAppCastRpc::TriggerSetup(tx) => {
+                                                let _ = tx.send(Ok(()));
+                                            }
+                                            PendingAppCastRpc::GetAppList(tx) => {
+                                                match GetAppListResponse::decode(data.as_slice()) {
+                                                    Ok(resp) => {
+                                                        let mut apps = resp.apps;
+                                                        apps.sort_by(|a, b| {
+                                                            a.label
+                                                                .as_deref()
+                                                                .unwrap_or("")
+                                                                .to_ascii_lowercase()
+                                                                .cmp(
+                                                                    &b.label
+                                                                        .as_deref()
+                                                                        .unwrap_or("")
+                                                                        .to_ascii_lowercase(),
+                                                                )
+                                                        });
+                                                        let _ = tx.send(Ok(apps));
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(Err(format!("GetAppList decode: {e}")));
+                                                    }
+                                                }
+                                            }
+                                            PendingAppCastRpc::EstablishOpenScreen(tx) => {
+                                                match EstablishOpenScreenResponse::decode(data.as_slice()) {
+                                                    Ok(resp) => {
+                                                        let _ = tx.send(Ok(resp));
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(Err(format!("EstablishOpenScreen decode: {e}")));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if Some(request_id) == notif_req_id && !data.is_empty() {
                                         if let Ok(ns) = NotificationSyncEvent::decode(data.as_slice()) {
                                             match ns.event {
                                                 Some(relay_core::notifications::notification_sync_event::Event::Initial(p)) => {
@@ -1801,9 +2115,26 @@ async fn run_devicelink_session(
         }
     }
 
+    for (_, pending) in appcast_pending {
+        match pending {
+            PendingAppCastRpc::TriggerSetup(tx) => {
+                let _ = tx.send(Err("DeviceLink disconnected".into()));
+            }
+            PendingAppCastRpc::GetAppList(tx) => {
+                let _ = tx.send(Err("DeviceLink disconnected".into()));
+            }
+            PendingAppCastRpc::EstablishOpenScreen(tx) => {
+                let _ = tx.send(Err("DeviceLink disconnected".into()));
+            }
+        }
+    }
+
     {
         let mut st = state.lock().await;
         st.devicelink_connected = false;
+        st.attestation_sent = false;
+        st.appcast_available = false;
+        st.peer_lan_addr = None;
         st.emit_status();
     }
     result
@@ -2018,9 +2349,55 @@ async fn main() {
         .find(|w| w[0] == "--webdav-port")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(48921);
+    let cli_keybox_path = args
+        .windows(2)
+        .find(|w| w[0] == "--keybox")
+        .map(|w| PathBuf::from(&w[1]));
 
     let account_path = data_dir.join("account.json");
     let synced_creds_path = data_dir.join("credentials.json");
+    let stored_keybox_path = data_dir.join("keybox.xml");
+
+    let initial_keybox: Option<Arc<Keybox>> = cli_keybox_path
+        .as_ref()
+        .and_then(|p| match Keybox::from_file(p) {
+            Ok(kb) => {
+                log_msg(format!(
+                    "Loaded attestation keybox from {}: {}",
+                    p.display(),
+                    format_keybox_summary(&kb)
+                ));
+                Some(Arc::new(kb))
+            }
+            Err(e) => {
+                log_msg(format!("Failed loading --keybox {}: {e}", p.display()));
+                None
+            }
+        })
+        .or_else(|| {
+            if stored_keybox_path.exists() {
+                match Keybox::from_file(&stored_keybox_path) {
+                    Ok(kb) => {
+                        log_msg(format!(
+                            "Loaded stored attestation keybox: {}",
+                            format_keybox_summary(&kb)
+                        ));
+                        Some(Arc::new(kb))
+                    }
+                    Err(e) => {
+                        log_msg(format!(
+                            "Failed loading stored keybox {}: {e}",
+                            stored_keybox_path.display()
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        });
+    let initial_kb_summary = initial_keybox.as_ref().map(|kb| format_keybox_summary(kb));
+    let keybox_slot = Arc::new(RwLock::new(initial_keybox));
 
     let initial_account: Option<GoogleAccountSession> = fs::read_to_string(&account_path)
         .ok()
@@ -2067,6 +2444,8 @@ async fn main() {
         account_email: initial_account.as_ref().map(|a| a.email.clone()),
         credential_count: init_key_count,
         last_sync_unix: initial_account.as_ref().and_then(|a| a.last_sync_unix_secs),
+        keybox_loaded: initial_kb_summary.is_some(),
+        keybox_summary: initial_kb_summary,
         ..Default::default()
     }));
     state.lock().await.emit_status();
@@ -2084,9 +2463,11 @@ async fn main() {
     log_msg(format!("FileProvider/WebDAV API listening on http://127.0.0.1:{webdav_port}/"));
 
     // Channels for UI commands
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(32);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
     let (notif_tx, mut notif_rx) = mpsc::channel::<NotifAction>(32);
+    let (appcast_rpc_tx, mut appcast_rpc_rx) = mpsc::channel::<AppCastRpc>(16);
     let (cancel_dl_tx, mut cancel_dl_rx) = mpsc::channel::<()>(4);
+    let active_appcast: Arc<Mutex<Option<ActiveAppCast>>> = Arc::new(Mutex::new(None));
 
     // Periodic Google Cloud credential auto-refresh task (immediately on startup if signed in,
     // then whenever wall-clock age >= 12h — resilient across MacBook lid-closed sleep and well
@@ -2174,7 +2555,11 @@ async fn main() {
         let acct_slot = account_slot.clone();
         let account_path = account_path.clone();
         let synced_creds_path = synced_creds_path.clone();
+        let stored_keybox_path = stored_keybox_path.clone();
+        let keybox_slot = keybox_slot.clone();
         let notif_tx = notif_tx.clone();
+        let appcast_rpc_tx = appcast_rpc_tx.clone();
+        let active_appcast = active_appcast.clone();
         let cancel_dl_tx = cancel_dl_tx.clone();
         let just_joined_hotspot = just_joined_hotspot.clone();
         tokio::spawn(async move {
@@ -2325,6 +2710,454 @@ async fn main() {
                     }
                     DaemonCommand::Reconnect => {
                         let _ = cancel_dl_tx.try_send(());
+                    }
+                    DaemonCommand::ImportKeybox { path } => {
+                        let res = fs::read_to_string(&path)
+                            .map_err(|e| format!("Failed to read {path}: {e}"))
+                            .and_then(|xml| {
+                                let kb = Keybox::from_xml(&xml)
+                                    .map_err(|e| format!("Invalid keybox XML: {e}"))?;
+                                write_secret_file(&stored_keybox_path, xml.as_bytes())?;
+                                Ok(kb)
+                            });
+                        match res {
+                            Ok(kb) => {
+                                let summary = format_keybox_summary(&kb);
+                                *keybox_slot.write().await = Some(Arc::new(kb));
+                                {
+                                    let mut st = state.lock().await;
+                                    st.keybox_loaded = true;
+                                    st.keybox_summary = Some(summary.clone());
+                                    st.emit_status();
+                                }
+                                log_msg(format!(
+                                    "Imported attestation keybox ({summary}); reconnecting DeviceLink..."
+                                ));
+                                let _ = cancel_dl_tx.try_send(());
+                                emit_json(&DaemonEvent::ActionResult {
+                                    action: "import_keybox".into(),
+                                    ok: true,
+                                    message: format!("Keybox loaded: {summary}"),
+                                });
+                            }
+                            Err(e) => {
+                                log_msg(format!("Import keybox failed: {e}"));
+                                emit_json(&DaemonEvent::ActionResult {
+                                    action: "import_keybox".into(),
+                                    ok: false,
+                                    message: e,
+                                });
+                            }
+                        }
+                    }
+                    DaemonCommand::ClearKeybox => {
+                        let _ = fs::remove_file(&stored_keybox_path);
+                        *keybox_slot.write().await = None;
+                        if let Some(ac) = active_appcast.lock().await.take() {
+                            ac.shutdown();
+                        }
+                        {
+                            let mut st = state.lock().await;
+                            st.keybox_loaded = false;
+                            st.keybox_summary = None;
+                            st.attestation_sent = false;
+                            st.appcast_available = false;
+                            st.appcast_active = false;
+                            st.emit_status();
+                        }
+                        let _ = cancel_dl_tx.try_send(());
+                        emit_json(&DaemonEvent::ActionResult {
+                            action: "clear_keybox".into(),
+                            ok: true,
+                            message: "Removed attestation keybox".into(),
+                        });
+                    }
+                    DaemonCommand::TriggerAppcastSetup => {
+                        let (tx, rx) = oneshot::channel();
+                        if appcast_rpc_tx
+                            .send(AppCastRpc::TriggerSetup { reply: tx })
+                            .await
+                            .is_ok()
+                        {
+                            match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                                Ok(Ok(Ok(()))) => emit_json(&DaemonEvent::ActionResult {
+                                    action: "trigger_appcast_setup".into(),
+                                    ok: true,
+                                    message: "Check your Android phone to approve App Mirroring setup".into(),
+                                }),
+                                Ok(Ok(Err(e))) => emit_json(&DaemonEvent::ActionResult {
+                                    action: "trigger_appcast_setup".into(),
+                                    ok: false,
+                                    message: e,
+                                }),
+                                _ => emit_json(&DaemonEvent::ActionResult {
+                                    action: "trigger_appcast_setup".into(),
+                                    ok: false,
+                                    message: "Timed out triggering AppCast setup on phone".into(),
+                                }),
+                            }
+                        }
+                    }
+                    DaemonCommand::ListApps => {
+                        let (tx, rx) = oneshot::channel();
+                        if appcast_rpc_tx
+                            .send(AppCastRpc::GetAppList { reply: tx })
+                            .await
+                            .is_ok()
+                        {
+                            match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                                Ok(Ok(Ok(apps))) => {
+                                    log_msg(format!("Listed {} apps from AppCastService", apps.len()));
+                                    emit_json(&DaemonEvent::AppList { apps });
+                                }
+                                Ok(Ok(Err(e))) => emit_json(&DaemonEvent::ActionResult {
+                                    action: "list_apps".into(),
+                                    ok: false,
+                                    message: e,
+                                }),
+                                _ => emit_json(&DaemonEvent::ActionResult {
+                                    action: "list_apps".into(),
+                                    ok: false,
+                                    message: "Timed out fetching app list (is DeviceLink + keybox connected?)".into(),
+                                }),
+                            }
+                        }
+                    }
+                    DaemonCommand::StartAppcast {
+                        package_name,
+                        width,
+                        height,
+                        dpi,
+                    } => {
+                        // Stop any existing AppCast session first
+                        if let Some(prev) = active_appcast.lock().await.take() {
+                            prev.shutdown();
+                            let mut st = state.lock().await;
+                            st.appcast_active = false;
+                            st.emit_status();
+                        }
+
+                        let req_w = width.unwrap_or(540).max(240);
+                        let req_h = height.unwrap_or(960).max(320);
+                        let req_dpi = dpi.unwrap_or(240).max(120);
+                        let peer_hint = state.lock().await.peer_lan_addr;
+                        let local_ip = local_lan_ipv4(peer_hint);
+                        let local_ip_str = local_ip.to_string();
+
+                        let setup_res: Result<(u16, String, ActiveAppCast), String> = async {
+                            let video_udp = tokio::net::UdpSocket::bind((local_ip, 0))
+                                .await
+                                .map_err(|e| format!("bind OpenScreen UDP on {local_ip}: {e}"))?;
+                            let video_udp_port = video_udp
+                                .local_addr()
+                                .map_err(|e| format!("video_udp local_addr: {e}"))?
+                                .port();
+                            let ctrl_srv = AppCastControlServer::bind(local_ip).await?;
+                            let touch_chan = Arc::new(AppCastTouchChannel::bind(local_ip).await?);
+
+                            let est_req = EstablishOpenScreenRequest {
+                                receiver_ip: Some(local_ip_str.clone()),
+                                receiver_udp_port: Some(video_udp_port as i32),
+                                width: Some(req_w),
+                                height: Some(req_h),
+                                dpi: Some(req_dpi),
+                                supported_video_codecs: vec![
+                                    "video/avc".to_string(),
+                                    "video/hevc".to_string(),
+                                ],
+                                control_socket: Some(ctrl_srv.endpoint_info(&local_ip_str)),
+                                touch_socket: Some(touch_chan.endpoint_info(&local_ip_str)),
+                                extra: Vec::new(),
+                            };
+
+                            let (rpc_tx, rpc_rx) = oneshot::channel();
+                            appcast_rpc_tx
+                                .send(AppCastRpc::EstablishOpenScreen {
+                                    req: est_req,
+                                    reply: rpc_tx,
+                                })
+                                .await
+                                .map_err(|_| "DeviceLink RPC channel closed".to_string())?;
+
+                            let resp = tokio::time::timeout(Duration::from_secs(15), rpc_rx)
+                                .await
+                                .map_err(|_| "Timed out waiting for EstablishOpenScreenConnection".to_string())?
+                                .map_err(|_| "EstablishOpenScreenConnection dropped".to_string())??;
+
+                            let sender_ip_str = resp.sender_ip.unwrap_or_default();
+                            let sender_port = resp.sender_udp_port.unwrap_or(0) as u16;
+                            let base_ssrc = resp.base_ssrc.unwrap_or(0) as u32;
+                            let selected_codec = resp
+                                .selected_codec
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "video/avc".to_string());
+                            if sender_ip_str.is_empty() || sender_port == 0 {
+                                return Err(
+                                    "Phone returned empty OpenScreen sender endpoint (approve App Mirroring setup on phone first)".into(),
+                                );
+                            }
+                            let sender_ip: std::net::IpAddr = sender_ip_str
+                                .parse()
+                                .map_err(|e| format!("Invalid sender IP {sender_ip_str}: {e}"))?;
+                            let sender_addr = std::net::SocketAddr::new(sender_ip, sender_port);
+                            log_msg(format!(
+                                "OpenScreen established: sender={sender_addr} base_ssrc={base_ssrc} codec={selected_codec} local={local_ip_str}:{video_udp_port}"
+                            ));
+
+                            // Accept encrypted TCP control & UDP_EMISSARY touch handshake concurrently
+                            let (mut ctrl_conn, touch_peer) = tokio::try_join!(
+                                ctrl_srv.accept(),
+                                touch_chan.wait_handshake(),
+                            )?;
+                            log_msg(format!("AppCast control TCP & UDP touch ({touch_peer}) ready"));
+
+                            let ctrl_tx = ctrl_conn.tx_handle();
+                            ctrl_tx.launch_app(&package_name).await?;
+                            log_msg(format!("Sent LaunchApp({package_name}) over AppCast control channel"));
+
+                            let (video_tx, video_rx) = mpsc::channel::<AppCastVideoFrame>(64);
+                            let (_pli_tx, pli_rx) = mpsc::channel::<()>(8);
+                            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                            let is_hevc = selected_codec.contains("hevc");
+                            let (bridge_port, video_bridge_task) =
+                                spawn_local_video_bridge(is_hevc, video_rx).await?;
+
+                            let openscreen_task = tokio::spawn(run_openscreen_receiver(
+                                Arc::new(video_udp),
+                                sender_addr,
+                                base_ssrc,
+                                video_tx,
+                                pli_rx,
+                                stop_rx,
+                            ));
+
+                            let state_for_ctrl = state.clone();
+                            let active_for_ctrl = active_appcast.clone();
+                            let control_rx_task = tokio::spawn(async move {
+                                loop {
+                                    match ctrl_conn.recv_event().await {
+                                        Ok(Some(RemoteControlEvent::ActivityChanged {
+                                            package_name,
+                                            class_name,
+                                            ..
+                                        })) => {
+                                            emit_json(&DaemonEvent::AppcastActivity {
+                                                package_name,
+                                                class_name,
+                                            });
+                                        }
+                                        Ok(Some(RemoteControlEvent::ClipboardChanged { items })) => {
+                                            if let Some(first) = items.into_iter().next() {
+                                                if !first.is_empty() {
+                                                    emit_json(&DaemonEvent::AppcastClipboard {
+                                                        text: first,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(RemoteControlEvent::SessionEnded)) => {
+                                            log_msg("Phone ended AppCast session");
+                                            if let Some(ac) = active_for_ctrl.lock().await.take() {
+                                                ac.shutdown();
+                                            }
+                                            {
+                                                let mut st = state_for_ctrl.lock().await;
+                                                st.appcast_active = false;
+                                                st.emit_status();
+                                            }
+                                            emit_json(&DaemonEvent::AppcastStopped {
+                                                reason: "Session ended on phone".into(),
+                                            });
+                                            break;
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            log_msg(format!("AppCast control channel closed: {e}"));
+                                            {
+                                                let mut st = state_for_ctrl.lock().await;
+                                                st.appcast_active = false;
+                                                st.emit_status();
+                                            }
+                                            emit_json(&DaemonEvent::AppcastStopped {
+                                                reason: "Control connection closed".into(),
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+
+                            Ok((
+                                bridge_port,
+                                selected_codec,
+                                ActiveAppCast {
+                                    control_tx: ctrl_tx,
+                                    touch: touch_chan,
+                                    stop_openscreen: Some(stop_tx),
+                                    video_bridge_task,
+                                    control_rx_task,
+                                    openscreen_task,
+                                    touch_seq: 0,
+                                    next_stream_id: 1,
+                                    active_pointer: None,
+                                },
+                            ))
+                        }
+                        .await;
+
+                        match setup_res {
+                            Ok((video_port, codec, runtime)) => {
+                                *active_appcast.lock().await = Some(runtime);
+                                {
+                                    let mut st = state.lock().await;
+                                    st.appcast_active = true;
+                                    st.emit_status();
+                                }
+                                emit_json(&DaemonEvent::AppcastStarted {
+                                    package_name,
+                                    video_port,
+                                    codec,
+                                    width: req_w,
+                                    height: req_h,
+                                });
+                            }
+                            Err(e) => {
+                                log_msg(format!("StartAppcast failed: {e}"));
+                                emit_json(&DaemonEvent::ActionResult {
+                                    action: "start_appcast".into(),
+                                    ok: false,
+                                    message: e,
+                                });
+                            }
+                        }
+                    }
+                    DaemonCommand::StopAppcast => {
+                        if let Some(ac) = active_appcast.lock().await.take() {
+                            ac.shutdown();
+                        }
+                        {
+                            let mut st = state.lock().await;
+                            st.appcast_active = false;
+                            st.emit_status();
+                        }
+                        emit_json(&DaemonEvent::AppcastStopped {
+                            reason: "Stopped by user".into(),
+                        });
+                    }
+                    DaemonCommand::AppcastTouch {
+                        action,
+                        x,
+                        y,
+                        view_width,
+                        view_height,
+                    } => {
+                        let mut guard = active_appcast.lock().await;
+                        if let Some(ref mut ac) = *guard {
+                            ac.touch_seq += 1;
+                            let seq = ac.touch_seq;
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            let mut pointers = Vec::new();
+                            let mut tombstones = Vec::new();
+                            match action.as_str() {
+                                "down" => {
+                                    let sid = ac.next_stream_id;
+                                    ac.next_stream_id = ac.next_stream_id.wrapping_add(1).max(1);
+                                    ac.active_pointer = Some((sid, x, y));
+                                    pointers.push(TouchPointer {
+                                        stream_id: sid,
+                                        pointer_id: 0,
+                                        tool_type: 1,
+                                        button_state: 1,
+                                        x,
+                                        y,
+                                        pressure: 1.0,
+                                        down_x: x,
+                                        down_y: y,
+                                    });
+                                }
+                                "move" => {
+                                    if let Some((sid, dx, dy)) = ac.active_pointer {
+                                        pointers.push(TouchPointer {
+                                            stream_id: sid,
+                                            pointer_id: 0,
+                                            tool_type: 1,
+                                            button_state: 1,
+                                            x,
+                                            y,
+                                            pressure: 1.0,
+                                            down_x: dx,
+                                            down_y: dy,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    // "up" / "cancel"
+                                    if let Some((sid, _, _)) = ac.active_pointer.take() {
+                                        tombstones.push(TouchTombstone {
+                                            stream_id: sid,
+                                            pointer_id: 0,
+                                            x,
+                                            y,
+                                        });
+                                    }
+                                }
+                            }
+                            let fb = build_touch_frame(
+                                seq,
+                                view_width.max(1.0),
+                                view_height.max(1.0),
+                                now_ms,
+                                &pointers,
+                                &tombstones,
+                                None,
+                            );
+                            let touch = ac.touch.clone();
+                            drop(guard);
+                            let _ = touch.send_touch_flatbuf(&fb).await;
+                        }
+                    }
+                    DaemonCommand::AppcastKey { keycode, action } => {
+                        let tx_opt = active_appcast
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|ac| ac.control_tx.clone());
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send_key_event(keycode, action).await;
+                        }
+                    }
+                    DaemonCommand::AppcastBack => {
+                        let tx_opt = active_appcast
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|ac| ac.control_tx.clone());
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send_back().await;
+                        }
+                    }
+                    DaemonCommand::AppcastResize { width, height, dpi } => {
+                        let tx_opt = active_appcast
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|ac| ac.control_tx.clone());
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.resize_display(width, height, dpi).await;
+                        }
+                    }
+                    DaemonCommand::AppcastClipboard { text } => {
+                        let tx_opt = active_appcast
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|ac| ac.control_tx.clone());
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send_clipboard(&text).await;
+                        }
                     }
                     DaemonCommand::ConnectPhoneWifi => {
                         let (ssid_opt, pass_opt) = {
@@ -2699,8 +3532,10 @@ async fn main() {
             state.clone(),
             dl_connected.clone(),
             ble_lock.clone(),
+            keybox_slot.clone(),
             &mut qa_rx,
             &mut notif_rx,
+            &mut appcast_rpc_rx,
             &mut cancel_dl_rx,
             &mut did_connect_tcp,
         )

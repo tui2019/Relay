@@ -44,8 +44,14 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APPEX_DIR/Con
 clang -O2 -fobjc-arc -Wall -Wextra \
   ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -framework Cocoa \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework CoreVideo \
   -framework FileProvider \
+  -framework QuartzCore \
+  -framework UniformTypeIdentifiers \
   -framework UserNotifications \
+  -framework VideoToolbox \
   -framework WebKit \
   "$SCRIPT_DIR/Relay.m" \
   -o "$APP_DIR/Contents/MacOS/Relay"

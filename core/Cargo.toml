@@ -20,16 +20,20 @@ path = "src/bin/relay_daemon.rs"
 
 [dependencies]
 aes = "0.8"
+aes-gcm = "0.10"
 base64 = "0.22"
 bytes = "1.7"
 cbc = { version = "0.1", features = ["std"] }
+ctr = "0.9"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
-p256 = { version = "0.13", features = ["ecdh", "arithmetic"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem", "arithmetic"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 prost = "0.13"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

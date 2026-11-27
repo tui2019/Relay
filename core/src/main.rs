@@ -1800,6 +1800,53 @@ async fn run_ble_weave_session(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if let Some(kb_path) = args
+        .windows(2)
+        .find(|w| w[0] == "--verify-keybox")
+        .map(|w| PathBuf::from(&w[1]))
+    {
+        match relay_core::attestation::Keybox::from_file(&kb_path) {
+            Ok(kb) => {
+                let s = kb.summary();
+                println!(
+                    "Keybox OK: alg={} certs={} google_root={} root_serial={} issuer_cn={:?}",
+                    s.algorithm, s.cert_count, s.has_google_root, s.root_serial_hex, s.leaf_issuer_cn
+                );
+                let challenge = b"relay-test-16byt";
+                match kb.mint_attestation_chain(challenge) {
+                    Ok(chain) => {
+                        println!(
+                            "Minted attestation chain: {} certs (leaf={} bytes)",
+                            chain.len(),
+                            chain[0].len()
+                        );
+                        if let Some(out_dir) = args
+                            .windows(2)
+                            .find(|w| w[0] == "--dump-chain")
+                            .map(|w| PathBuf::from(&w[1]))
+                        {
+                            let _ = fs::create_dir_all(&out_dir);
+                            for (i, der) in chain.iter().enumerate() {
+                                let _ = fs::write(out_dir.join(format!("cert_{i}.der")), der);
+                            }
+                            println!("Wrote cert_0.der..cert_{}.der to {}", chain.len() - 1, out_dir.display());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to mint attestation chain: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to load keybox {}: {e}", kb_path.display());
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let creds_path: Option<PathBuf> = args
         .windows(2)
         .find(|w| w[0] == "--credentials")

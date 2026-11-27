@@ -1,3 +1,5 @@
+pub mod appcast;
+pub mod attestation;
 pub mod continuity;
 pub mod devicelink;
 pub mod dtdi;
@@ -5,6 +7,7 @@ pub mod google_auth;
 pub mod hotspot;
 pub mod nearby_connections;
 pub mod notifications;
+pub mod openscreen;
 pub mod presence;
 pub mod quickaccess;
 pub mod ukey2;
