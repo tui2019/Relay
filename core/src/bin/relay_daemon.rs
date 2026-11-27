@@ -114,8 +114,10 @@ enum DaemonCommand {
         action: String,
         x: f32,
         y: f32,
+        #[allow(dead_code)]
         #[serde(default)]
         view_width: f32,
+        #[allow(dead_code)]
         #[serde(default)]
         view_height: f32,
     },
@@ -325,13 +327,15 @@ struct ActiveAppCast {
 }
 
 impl ActiveAppCast {
-    fn shutdown(mut self) {
+    async fn shutdown(mut self) {
+        self.control_tx.close().await;
         if let Some(tx) = self.stop_openscreen.take() {
             let _ = tx.send(());
         }
         self.openscreen_task.abort();
         self.video_bridge_task.abort();
         self.control_rx_task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(300), &mut self.control_rx_task).await;
     }
 }
 
@@ -2770,7 +2774,7 @@ async fn main() {
                         let _ = fs::remove_file(&stored_keybox_path);
                         *keybox_slot.write().await = None;
                         if let Some(ac) = active_appcast.lock().await.take() {
-                            ac.shutdown();
+                            ac.shutdown().await;
                         }
                         {
                             let mut st = state.lock().await;
@@ -2845,17 +2849,53 @@ async fn main() {
                         height,
                         dpi,
                     } => {
-                        // Stop any existing AppCast session first and give the phone a brief moment
-                        // to observe TCP FIN and release its previous VirtualDevice cleanly.
+                        // Fast path: if an AppCast session is ALREADY active, switch apps directly
+                        // via LaunchApp on the existing encrypted TCP control channel (instant,
+                        // zero VirtualDevice/MediaCodec teardown race!).
+                        let reuse_tx = active_appcast
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|ac| ac.control_tx.clone());
+                        if let Some(ctrl_tx) = reuse_tx {
+                            if ctrl_tx.launch_app(&package_name).await.is_ok() {
+                                log_msg(format!(
+                                    "Switched active AppCast session to {package_name} via LaunchApp"
+                                ));
+                                continue;
+                            }
+                        }
+
+                        // Wait briefly if DeviceLink is mid-reconnect so we never fire
+                        // EstablishOpenScreenConnection before AppCastService unlocks!
+                        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+                        while !state.lock().await.appcast_available {
+                            if tokio::time::Instant::now() >= wait_deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        if !state.lock().await.appcast_available {
+                            let msg = "AppCastService not ready yet (DeviceLink reconnecting)".to_string();
+                            log_msg(format!("StartAppcast skipped: {msg}"));
+                            emit_json(&DaemonEvent::ActionResult {
+                                action: "start_appcast".into(),
+                                ok: false,
+                                message: msg,
+                            });
+                            continue;
+                        }
+
+                        // Tear down any stale AppCast session cleanly (explicit TCP FIN + await task drop)
                         let had_prev = active_appcast.lock().await.take();
                         if let Some(prev) = had_prev {
-                            prev.shutdown();
+                            prev.shutdown().await;
                             {
                                 let mut st = state.lock().await;
                                 st.appcast_active = false;
                                 st.emit_status();
                             }
-                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
 
                         let req_w = width.unwrap_or(864).max(240);
@@ -2922,13 +2962,28 @@ async fn main() {
                                         "Phone returned empty OpenScreen sender endpoint (check firewall or approve App Mirroring setup on phone)".into(),
                                     );
                                 }
+                                log_msg(format!(
+                                    "EstablishOpenScreenConnection RPC returned {sip}:{sport}"
+                                ));
                                 Ok::<EstablishOpenScreenResponse, String>(resp)
+                            };
+
+                            let ctrl_fut = async {
+                                let conn = ctrl_srv.accept().await?;
+                                log_msg("AppCast control TCP accepted from phone");
+                                Ok::<_, String>(conn)
+                            };
+
+                            let touch_fut = async {
+                                let peer = touch_chan.wait_handshake().await?;
+                                log_msg(format!("AppCast UDP_EMISSARY handshake ok ({peer})"));
+                                Ok::<_, String>(peer)
                             };
 
                             let (resp, mut ctrl_conn, touch_peer) = tokio::try_join!(
                                 rpc_fut,
-                                ctrl_srv.accept(),
-                                touch_chan.wait_handshake(),
+                                ctrl_fut,
+                                touch_fut,
                             )?;
 
                             let sender_ip_str = resp.sender_ip.unwrap_or_default();
@@ -2993,7 +3048,7 @@ async fn main() {
                                         Ok(Some(RemoteControlEvent::SessionEnded)) => {
                                             log_msg("Phone ended AppCast session");
                                             if let Some(ac) = active_for_ctrl.lock().await.take() {
-                                                ac.shutdown();
+                                                ac.shutdown().await;
                                             }
                                             {
                                                 let mut st = state_for_ctrl.lock().await;
@@ -3072,7 +3127,8 @@ async fn main() {
                     }
                     DaemonCommand::StopAppcast => {
                         if let Some(ac) = active_appcast.lock().await.take() {
-                            ac.shutdown();
+                            log_msg("Stopping active AppCast session (sending TCP FIN)...");
+                            ac.shutdown().await;
                         }
                         {
                             let mut st = state.lock().await;

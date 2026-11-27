@@ -306,6 +306,13 @@ impl AppCastControlTx {
     pub async fn send_clipboard(&self, text: &str) -> Result<(), String> {
         self.send_plaintext(&build_clipboard_cmd(text, None)).await
     }
+
+    /// Gracefully send TCP FIN on the control channel so the phone immediately exits `ktk`
+    /// and tears down its `VirtualDisplay` cleanly before any subsequent session starts.
+    pub async fn close(&self) {
+        let mut guard = self.writer.lock().await;
+        let _ = guard.0.shutdown().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
