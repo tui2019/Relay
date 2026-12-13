@@ -48,7 +48,6 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework FileProvider \
-  -framework Intents \
   -framework Network \
   -framework QuartzCore \
   -framework UniformTypeIdentifiers \
