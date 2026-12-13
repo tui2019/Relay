@@ -2116,7 +2116,11 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         int status = ok ? t.terminationStatus : -1;
         NSString *txt = d ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"") : @"";
         NSString *trimmed = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        BOOL isFocused = (trimmed.length > 0);
+        NSString *lower = [trimmed lowercaseString];
+        BOOL isFocused = (lower.length > 0 &&
+                          ![lower isEqualToString:@"0"] &&
+                          ![lower isEqualToString:@"false"] &&
+                          ![lower isEqualToString:@"off"]);
         dispatch_async(dispatch_get_main_queue(), ^{
             RelayApp *s = weakSelf;
             if (!s) return;
