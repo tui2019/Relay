@@ -910,6 +910,9 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, assign) BOOL dndShortcutsChecked;
 @property (nonatomic, assign) BOOL hasRelayDndOnShortcut;
 @property (nonatomic, assign) BOOL hasRelayDndOffShortcut;
+@property (nonatomic, assign) BOOL hasRelayDndStatusShortcut;
+@property (nonatomic, assign) BOOL focusPollInFlight;
+@property (nonatomic, assign) NSTimeInterval lastShortcutListRefresh;
 @property (nonatomic, assign) BOOL appcastWaitTimedOut;
 @property (nonatomic, strong) NSTimer *appcastWaitTimer;
 @property (nonatomic, strong) nw_path_monitor_t pathMonitor;
@@ -2021,8 +2024,10 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 }
 
 - (void)startFocusDndSync {
-    // Request macOS Focus Status read permission (Intents.framework, public API) once;
-    // zero UI options — automatically syncs Mac Focus <-> Android DND over CDM SecureChannel.
+    // Zero-UI Focus/DND sync:
+    // - Uses INFocusStatusCenter if authorized (Developer ID + focus-status entitlement).
+    // - Automatically uses Apple Shortcuts ("Relay DND Status", "Relay DND On", "Relay DND Off")
+    //   when installed (required on ad-hoc signed macOS 14 apps since donotdisturbd XPC is private).
     if (@available(macOS 12.0, *)) {
         INFocusStatusCenter *center = [INFocusStatusCenter defaultCenter];
         if (center.authorizationStatus == INFocusStatusAuthorizationStatusNotDetermined) {
@@ -2030,19 +2035,35 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
                 (void)status;
             }];
         }
-        __weak typeof(self) weakSelf = self;
-        self.focusPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
-                                                              repeats:YES
-                                                                block:^(NSTimer * _Nonnull t) {
-            (void)t;
-            [weakSelf pollMacFocusStatus];
-        }];
-        self.focusPollTimer.tolerance = 0.5;
     }
+    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    [dnc addObserver:self
+            selector:@selector(onMacFocusHintNotification:)
+                name:@"_NSDoNotDisturbEnabledNotification"
+              object:nil];
+    [dnc addObserver:self
+            selector:@selector(onMacFocusHintNotification:)
+                name:@"_NSDoNotDisturbDisabledNotification"
+              object:nil];
+
+    __weak typeof(self) weakSelf = self;
+    self.focusPollTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
+                                                          repeats:YES
+                                                            block:^(NSTimer * _Nonnull t) {
+        (void)t;
+        [weakSelf pollMacFocusStatus];
+    }];
+    self.focusPollTimer.tolerance = 0.8;
     [self refreshDndShortcutsAvailability];
 }
 
+- (void)onMacFocusHintNotification:(NSNotification *)note {
+    (void)note;
+    [self pollMacFocusStatus];
+}
+
 - (void)refreshDndShortcutsAvailability {
+    self.lastShortcutListRefresh = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSTask *t = [[NSTask alloc] init];
         t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/shortcuts"];
@@ -2054,44 +2075,93 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         NSData *d = [out.fileHandleForReading readDataToEndOfFile];
         [t waitUntilExit];
         NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
-        BOOL hasOn = NO, hasOff = NO;
+        BOOL hasOn = NO, hasOff = NO, hasStatus = NO;
         for (NSString *line in [txt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
             NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if ([trimmed isEqualToString:@"Relay DND On"]) hasOn = YES;
             if ([trimmed isEqualToString:@"Relay DND Off"]) hasOff = YES;
+            if ([trimmed isEqualToString:@"Relay DND Status"]) hasStatus = YES;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.dndShortcutsChecked = YES;
             self.hasRelayDndOnShortcut = hasOn;
             self.hasRelayDndOffShortcut = hasOff;
+            self.hasRelayDndStatusShortcut = hasStatus;
         });
     });
 }
 
-- (void)pollMacFocusStatus {
-    if (@available(macOS 12.0, *)) {
-        INFocusStatusCenter *center = [INFocusStatusCenter defaultCenter];
-        if (center.authorizationStatus != INFocusStatusAuthorizationStatusAuthorized) return;
-        NSNumber *focused = center.focusStatus.isFocused;
-        if (!focused) return;
-        if (self.lastKnownMacFocused == nil) {
-            self.lastKnownMacFocused = focused;
-            return;
-        }
-        if ([focused boolValue] == [self.lastKnownMacFocused boolValue]) return;
-        self.lastKnownMacFocused = focused;
-        if (CFAbsoluteTimeGetCurrent() < self.suppressMacFocusSyncUntil) return;
-        if (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired) {
-            [self sendDaemonCommand:@{@"cmd": @"send_dnd", @"active": focused}];
-        }
+- (void)handleObservedMacFocus:(BOOL)isFocused {
+    if (self.lastKnownMacFocused == nil) {
+        self.lastKnownMacFocused = @(isFocused);
+        return;
+    }
+    if (isFocused == [self.lastKnownMacFocused boolValue]) return;
+    self.lastKnownMacFocused = @(isFocused);
+    if (CFAbsoluteTimeGetCurrent() < self.suppressMacFocusSyncUntil) return;
+    if (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired) {
+        [self sendDaemonCommand:@{@"cmd": @"send_dnd", @"active": @(isFocused)}];
     }
 }
 
+- (void)pollMacFocusStatus {
+    if (!self.deviceLinkConnected || !self.keyboxLoaded || self.keyboxExpired) return;
+
+    // 1. Native INFocusStatusCenter (if authorized via Apple Developer entitlement)
+    if (@available(macOS 12.0, *)) {
+        INFocusStatusCenter *center = [INFocusStatusCenter defaultCenter];
+        if (center.authorizationStatus == INFocusStatusAuthorizationStatusAuthorized) {
+            NSNumber *focused = center.focusStatus.isFocused;
+            if (focused) {
+                [self handleObservedMacFocus:[focused boolValue]];
+                return;
+            }
+        }
+    }
+
+    // 2. Periodically re-check Shortcuts list if user hasn't added the Relay DND shortcuts yet
+    if (!self.hasRelayDndStatusShortcut || !self.hasRelayDndOnShortcut || !self.hasRelayDndOffShortcut) {
+        if (CFAbsoluteTimeGetCurrent() - self.lastShortcutListRefresh > 15.0) {
+            [self refreshDndShortcutsAvailability];
+        }
+    }
+    if (!self.hasRelayDndStatusShortcut || self.focusPollInFlight) return;
+
+    // 3. Query current Focus via the user-approved "Relay DND Status" Shortcut
+    self.focusPollInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSTask *t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/shortcuts"];
+        t.arguments = @[@"run", @"Relay DND Status", @"--output-type", @"public.plain-text", @"--output-path", @"-"];
+        NSPipe *out = [NSPipe pipe];
+        t.standardOutput = out;
+        t.standardError = [NSPipe pipe];
+        BOOL ok = [t launchAndReturnError:nil];
+        NSData *d = ok ? [out.fileHandleForReading readDataToEndOfFile] : nil;
+        if (ok) [t waitUntilExit];
+        int status = ok ? t.terminationStatus : -1;
+        NSString *txt = d ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"") : @"";
+        NSString *trimmed = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        BOOL isFocused = (trimmed.length > 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RelayApp *s = weakSelf;
+            if (!s) return;
+            s.focusPollInFlight = NO;
+            if (status == 0) {
+                [s handleObservedMacFocus:isFocused];
+            }
+        });
+    });
+}
+
 - (void)applyRemoteDndStateToMac:(BOOL)active {
-    self.suppressMacFocusSyncUntil = CFAbsoluteTimeGetCurrent() + 5.0;
+    // Skip redundant write if Mac already matches this state
+    if (self.lastKnownMacFocused != nil && [self.lastKnownMacFocused boolValue] == active) {
+        return;
+    }
+    self.suppressMacFocusSyncUntil = CFAbsoluteTimeGetCurrent() + 6.0;
     self.lastKnownMacFocused = @(active);
-    // macOS locks direct donotdisturbd XPC behind private Apple entitlements;
-    // if the user has created "Relay DND On" / "Relay DND Off" Shortcuts, run them automatically.
     NSString *shortcutName = active ? @"Relay DND On" : @"Relay DND Off";
     BOOL available = active ? self.hasRelayDndOnShortcut : self.hasRelayDndOffShortcut;
     if (!available) {
@@ -2234,6 +2304,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         self.pathMonitor = nil;
     }
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [self.appcastWaitTimer invalidate];
     self.appcastWaitTimer = nil;
     [self.focusPollTimer invalidate];
