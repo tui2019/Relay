@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
 #import <FileProvider/FileProvider.h>
@@ -10,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1972,6 +1974,204 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @end
 
 // ---------------------------------------------------------------------------
+// RelayOpusAudioPlayer (Native AudioToolbox Opus -> 48kHz Stereo AudioQueue)
+// ---------------------------------------------------------------------------
+
+static const int kOpusAudioPoolSize = 12;
+static const UInt32 kOpusMaxFramesPerPacket = 5760; // 120ms @ 48kHz
+
+typedef struct {
+    const void *bytes;
+    UInt32 byteLen;
+    AudioStreamPacketDescription pktDesc;
+    BOOL consumed;
+} RelayOpusDecodeCtx;
+
+static OSStatus relayOpusInputDataProc(
+    AudioConverterRef inAudioConverter,
+    UInt32 *ioNumberDataPackets,
+    AudioBufferList *ioData,
+    AudioStreamPacketDescription **outDataPacketDescription,
+    void *inUserData
+) {
+    (void)inAudioConverter;
+    RelayOpusDecodeCtx *ctx = (RelayOpusDecodeCtx *)inUserData;
+    if (!ctx || ctx->consumed || ctx->bytes == NULL || ctx->byteLen == 0) {
+        *ioNumberDataPackets = 0;
+        return -1; // single-packet EOF sentinel
+    }
+    ctx->consumed = YES;
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mNumberChannels = 2;
+    ioData->mBuffers[0].mData = (void *)ctx->bytes;
+    ioData->mBuffers[0].mDataByteSize = ctx->byteLen;
+    *ioNumberDataPackets = 1;
+    if (outDataPacketDescription) {
+        *outDataPacketDescription = &ctx->pktDesc;
+    }
+    return noErr;
+}
+
+@interface RelayOpusAudioPlayer : NSObject {
+    AudioConverterRef _converter;
+    AudioQueueRef _queue;
+    AudioQueueBufferRef _pool[kOpusAudioPoolSize];
+    AudioQueueBufferRef _freeStack[kOpusAudioPoolSize];
+    int _freeTop;
+    int _queuedSinceStart;
+    BOOL _started;
+    BOOL _stopped;
+    pthread_mutex_t _lock;
+    int16_t _pcmScratch[kOpusMaxFramesPerPacket * 2];
+}
+- (void)enqueueOpusBytes:(const void *)bytes length:(UInt32)len;
+- (void)recycleBufferPtr:(AudioQueueBufferRef)buf;
+- (void)stop;
+@end
+
+static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer) {
+    (void)inAQ;
+    RelayOpusAudioPlayer *player = (__bridge RelayOpusAudioPlayer *)inUserData;
+    if (!player || !inBuffer) return;
+    [player recycleBufferPtr:inBuffer];
+}
+
+@implementation RelayOpusAudioPlayer
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_lock, NULL);
+        AudioStreamBasicDescription opusDesc;
+        memset(&opusDesc, 0, sizeof(opusDesc));
+        opusDesc.mSampleRate = 48000.0;
+        opusDesc.mFormatID = kAudioFormatOpus;
+        opusDesc.mChannelsPerFrame = 2;
+        opusDesc.mFramesPerPacket = 0; // variable Opus frame size (10/20/40/60ms)
+
+        AudioStreamBasicDescription pcmDesc;
+        memset(&pcmDesc, 0, sizeof(pcmDesc));
+        pcmDesc.mSampleRate = 48000.0;
+        pcmDesc.mFormatID = kAudioFormatLinearPCM;
+        pcmDesc.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        pcmDesc.mBytesPerPacket = 4;
+        pcmDesc.mFramesPerPacket = 1;
+        pcmDesc.mBytesPerFrame = 4;
+        pcmDesc.mChannelsPerFrame = 2;
+        pcmDesc.mBitsPerChannel = 16;
+
+        if (AudioConverterNew(&opusDesc, &pcmDesc, &_converter) != noErr) {
+            _converter = NULL;
+            return self;
+        }
+        if (AudioQueueNewOutput(&pcmDesc, relayAudioQueueOutputCallback, (__bridge void *)self,
+                                NULL, NULL, 0, &_queue) != noErr) {
+            AudioConverterDispose(_converter);
+            _converter = NULL;
+            _queue = NULL;
+            return self;
+        }
+        UInt32 bufBytes = kOpusMaxFramesPerPacket * 4;
+        for (int i = 0; i < kOpusAudioPoolSize; i++) {
+            if (AudioQueueAllocateBuffer(_queue, bufBytes, &_pool[i]) == noErr && _pool[i] != NULL) {
+                _freeStack[_freeTop++] = _pool[i];
+            }
+        }
+    }
+    return self;
+}
+
+- (void)recycleBufferPtr:(AudioQueueBufferRef)buf {
+    pthread_mutex_lock(&_lock);
+    if (!_stopped && _freeTop < kOpusAudioPoolSize) {
+        _freeStack[_freeTop++] = buf;
+    }
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)enqueueOpusBytes:(const void *)bytes length:(UInt32)len {
+    if (!_converter || !_queue || !bytes || len == 0 || _stopped) return;
+
+    RelayOpusDecodeCtx ctx;
+    ctx.bytes = bytes;
+    ctx.byteLen = len;
+    ctx.pktDesc.mStartOffset = 0;
+    ctx.pktDesc.mVariableFramesInPacket = 0;
+    ctx.pktDesc.mDataByteSize = len;
+    ctx.consumed = NO;
+
+    AudioBufferList abl;
+    abl.mNumberBuffers = 1;
+    abl.mBuffers[0].mNumberChannels = 2;
+    abl.mBuffers[0].mData = _pcmScratch;
+    abl.mBuffers[0].mDataByteSize = sizeof(_pcmScratch);
+
+    UInt32 outFrames = kOpusMaxFramesPerPacket;
+    OSStatus st = AudioConverterFillComplexBuffer(_converter, relayOpusInputDataProc, &ctx, &outFrames, &abl, NULL);
+    if ((st != noErr && st != -1) || outFrames == 0) {
+        return;
+    }
+
+    UInt32 outBytes = outFrames * 4;
+    AudioQueueBufferRef buf = NULL;
+    pthread_mutex_lock(&_lock);
+    if (!_stopped && _freeTop > 0) {
+        buf = _freeStack[--_freeTop];
+    }
+    pthread_mutex_unlock(&_lock);
+    if (!buf || outBytes > buf->mAudioDataBytesCapacity) {
+        return; // drop burst frame instead of growing latency
+    }
+
+    memcpy(buf->mAudioData, _pcmScratch, outBytes);
+    buf->mAudioDataByteSize = outBytes;
+    if (AudioQueueEnqueueBuffer(_queue, buf, 0, NULL) != noErr) {
+        pthread_mutex_lock(&_lock);
+        if (!_stopped && _freeTop < kOpusAudioPoolSize) {
+            _freeStack[_freeTop++] = buf;
+        }
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    if (!_started) {
+        _queuedSinceStart++;
+        if (_queuedSinceStart >= 2) { // ~40ms pre-roll for glitch-free start
+            if (AudioQueueStart(_queue, NULL) == noErr) {
+                _started = YES;
+            }
+        }
+    }
+}
+
+- (void)stop {
+    pthread_mutex_lock(&_lock);
+    if (_stopped) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    _stopped = YES;
+    _freeTop = 0;
+    pthread_mutex_unlock(&_lock);
+
+    if (_queue) {
+        AudioQueueStop(_queue, true);
+        AudioQueueDispose(_queue, true);
+        _queue = NULL;
+    }
+    if (_converter) {
+        AudioConverterDispose(_converter);
+        _converter = NULL;
+    }
+}
+
+- (void)dealloc {
+    [self stop];
+    pthread_mutex_destroy(&_lock);
+}
+
+@end
+
+// ---------------------------------------------------------------------------
 // RelayApp Implementation
 // ---------------------------------------------------------------------------
 
@@ -3394,7 +3594,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     }
 }
 
-#pragma mark - Hardware VideoToolbox Stream Reader
+#pragma mark - Hardware VideoToolbox & AudioToolbox Opus Stream Reader
 
 - (void)startAppCastVideoReaderOnPort:(uint16_t)port {
     self.appcastReaderActive = YES;
@@ -3429,6 +3629,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         s0.appcastSockFd = fd;
 
         CMVideoFormatDescriptionRef fmtDesc = NULL;
+        RelayOpusAudioPlayer *audioPlayer = [[RelayOpusAudioPlayer alloc] init];
         NSData *cachedSps = nil;
         NSData *cachedPps = nil;
         NSData *cachedVps = nil;
@@ -3440,6 +3641,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             if (!readExactFd(fd, hdr, sizeof(hdr))) break;
 
             uint8_t flags = hdr[0];
+            BOOL isAudio = (flags & 4) != 0;
             BOOL isHevc = (flags & 2) != 0;
             uint16_t fw = (uint16_t)((hdr[1] << 8) | hdr[2]);
             uint16_t fh = (uint16_t)((hdr[3] << 8) | hdr[4]);
@@ -3452,6 +3654,13 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 
             NSMutableData *payData = payLen > 0 ? [NSMutableData dataWithLength:payLen] : nil;
             if (payLen > 0 && !readExactFd(fd, payData.mutableBytes, payLen)) break;
+
+            if (isAudio) {
+                if (payData.length > 0) {
+                    [audioPlayer enqueueOpusBytes:payData.bytes length:(UInt32)payData.length];
+                }
+                continue;
+            }
 
             if (fw > 0 && fh > 0) {
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -3576,6 +3785,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             });
         }
 
+        [audioPlayer stop];
         if (fmtDesc) CFRelease(fmtDesc);
         close(fd);
         dispatch_async(dispatch_get_main_queue(), ^{

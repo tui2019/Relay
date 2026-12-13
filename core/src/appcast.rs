@@ -925,10 +925,12 @@ pub fn local_lan_ipv4(peer_hint: Option<SocketAddr>) -> IpAddr {
 /// Spawn a loopback TCP video stream server that pushes framed Annex-B H.264/HEVC frames
 /// to `Relay.app`:
 /// `[codec_flags: u8][width: u16 BE][height: u16 BE][csd_len: u32 BE][payload_len: u32 BE][csd][payload]`
-/// where `codec_flags`: bit 0 = is_keyframe, bit 1 = is_hevc (0=H.264, 1=HEVC).
+/// where `codec_flags`: bit 0 = is_keyframe, bit 1 = is_hevc (0=H.264, 1=HEVC),
+/// bit 2 = is_audio (48 kHz stereo raw Opus frame in `payload`).
 pub async fn spawn_local_video_bridge(
     is_hevc: bool,
     mut video_rx: mpsc::Receiver<crate::openscreen::AppCastVideoFrame>,
+    mut audio_rx: mpsc::Receiver<crate::openscreen::AppCastAudioFrame>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -969,6 +971,23 @@ pub async fn spawn_local_video_bridge(
             s.flush().await.is_ok()
         }
 
+        async fn write_audio_frame(
+            s: &mut TcpStream,
+            a: &crate::openscreen::AppCastAudioFrame,
+        ) -> bool {
+            let mut hdr = [0u8; 13];
+            hdr[0] = 4u8; // bit 2 = Opus 48kHz stereo audio frame
+            hdr[9..13].copy_from_slice(&(a.opus_payload.len() as u32).to_be_bytes());
+            if s.write_all(&hdr).await.is_err() {
+                return false;
+            }
+            if !a.opus_payload.is_empty() && s.write_all(&a.opus_payload).await.is_err() {
+                return false;
+            }
+            s.flush().await.is_ok()
+        }
+
+        let mut audio_open = true;
         loop {
             tokio::select! {
                 acc = listener.accept() => {
@@ -988,6 +1007,20 @@ pub async fn spawn_local_video_bridge(
                     if let Some(ref mut s) = client {
                         if !write_frame(s, is_hevc, &frame).await {
                             client = None;
+                        }
+                    }
+                }
+                maybe_audio = audio_rx.recv(), if audio_open => {
+                    match maybe_audio {
+                        Some(audio) => {
+                            if let Some(ref mut s) = client {
+                                if !write_audio_frame(s, &audio).await {
+                                    client = None;
+                                }
+                            }
+                        }
+                        None => {
+                            audio_open = false;
                         }
                     }
                 }

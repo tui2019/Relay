@@ -9,9 +9,10 @@
 
 use crate::attestation::Keybox;
 use crate::continuity::{
-    encode_clipboard_transfer, task_continuity_message, ClipboardTransferReassembler,
-    EncodedClipData, EncodedClipDataItem, TaskContinuityMessage, CDM_MESSAGE_ID_TASK_CONTINUITY,
-    DEFAULT_CLIP_CHUNK_SIZE,
+    task_continuity_message, ClipboardTransferReassembler, EncodedClipDataItem,
+    EncodedClipDescription, TaskContinuityMessage, UniversalClipboardClipChangedMessage,
+    UniversalClipboardClipItemRequestMessage, UniversalClipboardClipItemRequestResponseMessage,
+    CDM_MESSAGE_ID_TASK_CONTINUITY,
 };
 use crate::ukey2::{D2DConnectionContext, Ukey2Initiator, Ukey2Responder};
 use prost::Message;
@@ -442,6 +443,7 @@ pub struct CdmSecureChannel {
     outbound: Vec<Vec<u8>>,
     next_seq: i32,
     clip_reassembler: ClipboardTransferReassembler,
+    last_sent_clip: Option<(EncodedClipDescription, String)>,
     cds_next_handle_id: i64,
     cds_instance_id: i64,
     dnd_peer_node: Option<(String, u64)>,
@@ -459,6 +461,7 @@ impl CdmSecureChannel {
             outbound: Vec::new(),
             next_seq: 0,
             clip_reassembler: ClipboardTransferReassembler::default(),
+            last_sent_clip: None,
             cds_next_handle_id: 1,
             cds_instance_id: (rand::random::<u32>() as i64) | 1,
             dnd_peer_node: None,
@@ -484,6 +487,7 @@ impl CdmSecureChannel {
             outbound: vec![wire],
             next_seq: 0,
             clip_reassembler: ClipboardTransferReassembler::default(),
+            last_sent_clip: None,
             cds_next_handle_id: 1,
             cds_instance_id: (rand::random::<u32>() as i64) | 1,
             dnd_peer_node: None,
@@ -525,11 +529,13 @@ impl CdmSecureChannel {
         Ok(seq)
     }
 
-    /// Send a plain-text clipboard clip to the Android phone via `TaskContinuity` Universal Clipboard
-    /// (`CDM_MSG_ONEWAY_TASK_CONTINUITY = 1130858628`).
+    /// Send a plain-text clipboard clip to the Android phone via Android 17 `TaskContinuity`
+    /// Universal Clipboard (`CDM_MSG_ONEWAY_TASK_CONTINUITY = 0x43678884`):
+    /// announces `UniversalClipboardClipChangedMessage` (tag 6) and serves the item when the phone
+    /// replies with `UniversalClipboardClipItemRequestMessage` (tag 8).
     pub fn send_clipboard_text(
         &mut self,
-        device_id: &str,
+        _device_id: &str,
         device_name: &str,
         text: &str,
     ) -> Result<(), CdmError> {
@@ -537,21 +543,22 @@ impl CdmSecureChannel {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let clip = EncodedClipData {
+        let desc = EncodedClipDescription {
             label: Some(device_name.to_string()),
-            is_sensitive: false,
             timestamp_ms: now_ms,
-            items: vec![EncodedClipDataItem {
-                text: Some(text.to_string()),
-                html_text: None,
-                uri: None,
-            }],
+            is_sensitive: false,
+            device_name: Some(device_name.to_string()),
         };
-        let msgs = encode_clipboard_transfer(device_id, device_name, &clip, DEFAULT_CLIP_CHUNK_SIZE);
-        for msg in msgs {
-            self.send_oneway(CDM_MSG_ONEWAY_TASK_CONTINUITY, &msg.encode_to_vec())?;
-        }
-        Ok(())
+        self.last_sent_clip = Some((desc.clone(), text.to_string()));
+        let msg = TaskContinuityMessage {
+            payload: Some(task_continuity_message::Payload::ClipboardChanged(
+                UniversalClipboardClipChangedMessage {
+                    description: Some(desc),
+                    item_count: 1,
+                },
+            )),
+        };
+        self.send_oneway(CDM_MSG_ONEWAY_TASK_CONTINUITY, &msg.encode_to_vec())
     }
 
     /// Send a Do Not Disturb state update (`active = true` -> ON, `false` -> OFF) to Android 17
@@ -960,6 +967,82 @@ impl CdmSecureChannel {
             if message_id == CDM_MSG_ONEWAY_TASK_CONTINUITY {
                 if let Ok(tc) = TaskContinuityMessage::decode(data) {
                     match tc.payload {
+                        Some(task_continuity_message::Payload::ClipboardChanged(changed)) => {
+                            if changed.item_count > 0 {
+                                if let Some(desc) = changed.description {
+                                    if !desc.is_sensitive {
+                                        let req = TaskContinuityMessage {
+                                            payload: Some(
+                                                task_continuity_message::Payload::ClipboardItemRequest(
+                                                    UniversalClipboardClipItemRequestMessage {
+                                                        description: Some(desc),
+                                                        item_id: 0,
+                                                    },
+                                                ),
+                                            ),
+                                        };
+                                        let _ = self.send_oneway(
+                                            CDM_MSG_ONEWAY_TASK_CONTINUITY,
+                                            &req.encode_to_vec(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Some(task_continuity_message::Payload::ClipboardItemRequest(req)) => {
+                            if let Some(req_desc) = req.description {
+                                let resp = match &self.last_sent_clip {
+                                    Some((desc, text))
+                                        if desc.timestamp_ms == req_desc.timestamp_ms
+                                            && req.item_id == 0 =>
+                                    {
+                                        UniversalClipboardClipItemRequestResponseMessage {
+                                            description: Some(req_desc),
+                                            item_id: req.item_id,
+                                            item: Some(EncodedClipDataItem {
+                                                text: Some(text.clone()),
+                                                html_text: None,
+                                                uri: None,
+                                            }),
+                                            failure_code: None,
+                                        }
+                                    }
+                                    _ => UniversalClipboardClipItemRequestResponseMessage {
+                                        description: Some(req_desc),
+                                        item_id: req.item_id,
+                                        item: None,
+                                        failure_code: Some(1), // CURRENT_CLIP_DOES_NOT_MATCH
+                                    },
+                                };
+                                let tc_resp = TaskContinuityMessage {
+                                    payload: Some(
+                                        task_continuity_message::Payload::ClipboardItemResponse(
+                                            resp,
+                                        ),
+                                    ),
+                                };
+                                let _ = self.send_oneway(
+                                    CDM_MSG_ONEWAY_TASK_CONTINUITY,
+                                    &tc_resp.encode_to_vec(),
+                                );
+                            }
+                        }
+                        Some(task_continuity_message::Payload::ClipboardItemResponse(resp)) => {
+                            if let Some(item) = resp.item {
+                                let (is_sensitive, timestamp_ms) = resp
+                                    .description
+                                    .as_ref()
+                                    .map(|d| (d.is_sensitive, d.timestamp_ms))
+                                    .unwrap_or((false, 0));
+                                events.push(CdmEvent::ClipboardReceived {
+                                    text: item.text,
+                                    html_text: item.html_text,
+                                    uri: item.uri,
+                                    is_sensitive,
+                                    timestamp_ms,
+                                });
+                            }
+                        }
                         Some(task_continuity_message::Payload::ClipboardTransferStart(start)) => {
                             self.clip_reassembler.start_transfer(&start);
                         }
@@ -1257,15 +1340,27 @@ mod tests {
         }
         assert!(a_secured && b_secured && a.is_secured() && b.is_secured());
 
-        // Test Universal Clipboard Mac -> Phone
+        // Test Universal Clipboard Mac -> Phone (2-step Android 17 ClipChanged -> ItemRequest -> ItemResponse)
         a.send_clipboard_text("mac-1", "MacBook Pro", "Hello Pixel Universal Clipboard!")
             .unwrap();
         let mut got_clip = None;
-        for pkt in a.take_outbound() {
-            for ev in b.feed_bytes(&pkt).unwrap() {
-                if let CdmEvent::ClipboardReceived { text, .. } = ev {
-                    got_clip = text;
+        for _ in 0..4 {
+            for pkt in a.take_outbound() {
+                for ev in b.feed_bytes(&pkt).unwrap() {
+                    if let CdmEvent::ClipboardReceived { text, .. } = ev {
+                        got_clip = text;
+                    }
                 }
+            }
+            for pkt in b.take_outbound() {
+                for ev in a.feed_bytes(&pkt).unwrap() {
+                    if let CdmEvent::ClipboardReceived { text, .. } = ev {
+                        got_clip = text;
+                    }
+                }
+            }
+            if got_clip.is_some() {
+                break;
             }
         }
         assert_eq!(got_clip.as_deref(), Some("Hello Pixel Universal Clipboard!"));

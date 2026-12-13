@@ -23,7 +23,7 @@ use relay_core::devicelink::{
     CAPABILITY_TASK_HANDOFF, SERVICE_APP_CAST, SERVICE_COMPANION_TRANSPORT,
     SERVICE_MULTIDEVICE_SYNC_SETUP, SERVICE_NOTIFICATION_SYNC, SERVICE_QUICK_ACCESS,
 };
-use relay_core::openscreen::{run_openscreen_receiver, AppCastVideoFrame};
+use relay_core::openscreen::{run_openscreen_receiver, AppCastAudioFrame, AppCastVideoFrame};
 use relay_core::dtdi::{
     build_app_channel_message, build_channel_message_typed, build_devicelink_wakeup_message,
     decode_dtdi_message, dtdi_message, unwrap_channel_payload, PACKAGE_AMBIENT_STREAMING,
@@ -3639,17 +3639,19 @@ async fn main() {
                             log_msg(format!("Sent LaunchApp({package_name}) over AppCast control channel"));
 
                             let (video_tx, video_rx) = mpsc::channel::<AppCastVideoFrame>(64);
+                            let (audio_tx, audio_rx) = mpsc::channel::<AppCastAudioFrame>(128);
                             let (_pli_tx, pli_rx) = mpsc::channel::<()>(8);
                             let (stop_tx, stop_rx) = oneshot::channel::<()>();
                             let is_hevc = selected_codec.contains("hevc");
                             let (bridge_port, video_bridge_task) =
-                                spawn_local_video_bridge(is_hevc, video_rx).await?;
+                                spawn_local_video_bridge(is_hevc, video_rx, audio_rx).await?;
 
                             let openscreen_task = tokio::spawn(run_openscreen_receiver(
                                 Arc::new(video_udp),
                                 sender_addr,
                                 base_ssrc,
                                 video_tx,
+                                audio_tx,
                                 pli_rx,
                                 stop_rx,
                             ));

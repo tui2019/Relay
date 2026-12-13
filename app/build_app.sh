@@ -45,6 +45,7 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -framework Cocoa \
   -framework AVFoundation \
+  -framework AudioToolbox \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework FileProvider \

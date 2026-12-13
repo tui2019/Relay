@@ -29,10 +29,10 @@ pub enum ContinuityError {
     InvalidChunkIndex { chunk_id: usize, expected: usize },
 }
 
-/// `TaskContinuityMessage.java`
+/// `TaskContinuityMessage.java` (Android 17 `CP4A.261205.008.B2` + legacy preview tags 4/5)
 #[derive(Clone, PartialEq, Message)]
 pub struct TaskContinuityMessage {
-    #[prost(oneof = "task_continuity_message::Payload", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "task_continuity_message::Payload", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub payload: Option<task_continuity_message::Payload>,
 }
 
@@ -50,7 +50,57 @@ pub mod task_continuity_message {
         ClipboardTransferStart(UniversalClipboardClipTransferStartMessage),
         #[prost(message, tag = "5")]
         ClipboardTransferChunk(UniversalClipboardClipTransferChunkMessage),
+        #[prost(message, tag = "6")]
+        ClipboardChanged(UniversalClipboardClipChangedMessage),
+        #[prost(message, tag = "7")]
+        ClipboardItemResponse(UniversalClipboardClipItemRequestResponseMessage),
+        #[prost(message, tag = "8")]
+        ClipboardItemRequest(UniversalClipboardClipItemRequestMessage),
     }
+}
+
+/// `EncodedClipDescription.java`
+#[derive(Clone, PartialEq, Message)]
+pub struct EncodedClipDescription {
+    #[prost(string, optional, tag = "1")]
+    pub label: Option<String>,
+    #[prost(int64, tag = "2")]
+    pub timestamp_ms: i64,
+    #[prost(bool, tag = "3")]
+    pub is_sensitive: bool,
+    #[prost(string, optional, tag = "4")]
+    pub device_name: Option<String>,
+}
+
+/// `UniversalClipboardClipChangedMessage.java` (tag 6)
+#[derive(Clone, PartialEq, Message)]
+pub struct UniversalClipboardClipChangedMessage {
+    #[prost(message, optional, tag = "1")]
+    pub description: Option<EncodedClipDescription>,
+    #[prost(int32, tag = "2")]
+    pub item_count: i32,
+}
+
+/// `UniversalClipboardClipItemRequestMessage.java` (tag 8)
+#[derive(Clone, PartialEq, Message)]
+pub struct UniversalClipboardClipItemRequestMessage {
+    #[prost(message, optional, tag = "1")]
+    pub description: Option<EncodedClipDescription>,
+    #[prost(int32, tag = "3")]
+    pub item_id: i32,
+}
+
+/// `UniversalClipboardClipItemRequestResponseMessage.java` (tag 7)
+#[derive(Clone, PartialEq, Message)]
+pub struct UniversalClipboardClipItemRequestResponseMessage {
+    #[prost(message, optional, tag = "1")]
+    pub description: Option<EncodedClipDescription>,
+    #[prost(int32, tag = "2")]
+    pub item_id: i32,
+    #[prost(message, optional, tag = "3")]
+    pub item: Option<EncodedClipDataItem>,
+    #[prost(int32, optional, tag = "4")]
+    pub failure_code: Option<i32>,
 }
 
 /// `UniversalClipboardClipTransferStartMessage.java`

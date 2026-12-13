@@ -32,6 +32,12 @@ pub struct AppCastVideoFrame {
 }
 
 #[derive(Debug, Clone)]
+pub struct AppCastAudioFrame {
+    pub frame_id: u32,
+    pub opus_payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CastRtpPacket<'a> {
     pub payload_type: u8,
     pub marker: bool,
@@ -501,6 +507,7 @@ pub async fn run_openscreen_receiver(
     sender_addr: SocketAddr,
     base_ssrc: u32,
     video_tx: mpsc::Sender<AppCastVideoFrame>,
+    audio_tx: mpsc::Sender<AppCastAudioFrame>,
     mut pli_rx: mpsc::Receiver<()>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -512,6 +519,7 @@ pub async fn run_openscreen_receiver(
 
     // Immediately kick off feedback + PLI so the phone sends its initial keyframe & CSD!
     let _ = socket.send_to(&video.build_feedback(true), sender_addr).await;
+    let _ = socket.send_to(&audio.build_feedback(false), sender_addr).await;
 
     let mut buf = vec![0u8; 65535];
     let mut rtcp_tick = tokio::time::interval(Duration::from_millis(40));
@@ -578,6 +586,17 @@ pub async fn run_openscreen_receiver(
                 } else if pkt.ssrc == audio.sender_ssrc {
                     let completed = audio.push_packet(&pkt);
                     if !completed.is_empty() {
+                        for (fid, plain) in completed {
+                            // Android's Opus MediaCodec encoder occasionally emits a 19-byte "OpusHead"
+                            // header packet on stream start (`jxc.java:231-244` ignores it).
+                            if plain.is_empty() || plain.starts_with(b"OpusHead") {
+                                continue;
+                            }
+                            let _ = audio_tx.try_send(AppCastAudioFrame {
+                                frame_id: fid,
+                                opus_payload: plain,
+                            });
+                        }
                         let fb = audio.build_feedback(false);
                         let _ = socket.send_to(&fb, sender_addr).await;
                     }
