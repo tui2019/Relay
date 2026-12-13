@@ -48,6 +48,8 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework FileProvider \
+  -framework Intents \
+  -framework Network \
   -framework QuartzCore \
   -framework UniformTypeIdentifiers \
   -framework UserNotifications \
@@ -155,6 +157,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Relay uses Bluetooth LE to discover and connect to your Android phone.</string>
+    <key>NSFocusStatusUsageDescription</key>
+    <string>Relay reads your Focus status to sync Do Not Disturb with your Android phone.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Relay uses your local Wi-Fi network for Notification Sync and Finder file access.</string>
 </dict>

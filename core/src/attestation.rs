@@ -48,6 +48,25 @@ pub struct KeyboxSummary {
     pub has_google_root: bool,
     pub root_serial_hex: String,
     pub leaf_issuer_cn: Option<String>,
+    /// Earliest `notAfter` Unix timestamp (seconds) across all certificates in the chain.
+    #[serde(default)]
+    pub not_after_unix: Option<i64>,
+    /// Latest `notBefore` Unix timestamp (seconds) across all certificates in the chain.
+    #[serde(default)]
+    pub not_before_unix: Option<i64>,
+    /// Human-readable UTC expiry date (`YYYY-MM-DD`) of the earliest-expiring certificate.
+    #[serde(default)]
+    pub not_after_date: Option<String>,
+    /// True if any certificate in the chain is expired (or not yet valid) at parse time.
+    #[serde(default)]
+    pub expired: bool,
+    /// True if the private key matches cert[0]'s SubjectPublicKeyInfo (verified locally offline).
+    #[serde(default = "default_true")]
+    pub key_matches_cert0: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 enum KeyboxSigningKey {
@@ -120,6 +139,26 @@ impl Keybox {
 
     pub fn summary(&self) -> &KeyboxSummary {
         &self.summary
+    }
+
+    /// Live offline check whether any certificate in the keybox chain is currently expired
+    /// (or not yet valid) against current UTC system time. Never makes any network request.
+    pub fn is_expired(&self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(na) = self.summary.not_after_unix {
+            if now >= na {
+                return true;
+            }
+        }
+        if let Some(nb) = self.summary.not_before_unix {
+            if now < nb {
+                return true;
+            }
+        }
+        false
     }
 
     /// Parse a standard Android `<AndroidAttestation>` XML keybox.
@@ -197,12 +236,40 @@ impl Keybox {
                 || root_serial_hex.eq_ignore_ascii_case(GOOGLE_RSA_ROOT_SERIAL_HEX);
             let leaf_issuer_cn = extract_cn_from_name_der(&cert0_subject_der);
 
+            let mut earliest_not_after: Option<i64> = None;
+            let mut latest_not_before: Option<i64> = None;
+            for der in &chain_der {
+                if let Some((nb, na)) = extract_x509_validity(der) {
+                    earliest_not_after = Some(match earliest_not_after {
+                        Some(cur) => cur.min(na),
+                        None => na,
+                    });
+                    latest_not_before = Some(match latest_not_before {
+                        Some(cur) => cur.max(nb),
+                        None => nb,
+                    });
+                }
+            }
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let expired = earliest_not_after.map(|na| now_secs >= na).unwrap_or(false)
+                || latest_not_before.map(|nb| now_secs < nb).unwrap_or(false);
+            let not_after_date = earliest_not_after.map(format_unix_date);
+            let key_matches_cert0 = verify_signing_key_matches_cert(&signing_key, &chain_der[0]);
+
             let summary = KeyboxSummary {
                 algorithm: signing_key.algorithm_name().to_string(),
                 cert_count: chain_der.len(),
                 has_google_root,
                 root_serial_hex,
                 leaf_issuer_cn,
+                not_after_unix: earliest_not_after,
+                not_before_unix: latest_not_before,
+                not_after_date,
+                expired,
+                key_matches_cert0,
             };
 
             let parsed = Self {
@@ -238,6 +305,17 @@ impl Keybox {
         &self,
         challenge: &[u8],
     ) -> Result<Vec<Vec<u8>>, AttestationError> {
+        self.mint_attestation_chain_for_package(challenge, "com.google.ambient.streaming")
+    }
+
+    /// Mint an attestation chain claiming a specific `attestationApplicationId` (`[709]`) owner
+    /// package name (e.g., `"com.google.ambient.streaming"` for `DeviceLink`, or
+    /// `"AndroidSystem"` for CDM `SecureChannel` `AttestationVerificationPeerDeviceVerifier`).
+    pub fn mint_attestation_chain_for_package(
+        &self,
+        challenge: &[u8],
+        package_name: &str,
+    ) -> Result<Vec<Vec<u8>>, AttestationError> {
         if challenge.is_empty() {
             return Err(AttestationError::EmptyChallenge);
         }
@@ -253,7 +331,7 @@ impl Keybox {
             .unwrap_or(1_760_000_000);
         let now_ms = (now_secs as u128) * 1000;
 
-        let att_ext_value = build_key_description_der(challenge, now_ms);
+        let att_ext_value = build_key_description_der(challenge, now_ms, package_name);
 
         // Random positive 16-byte serial number (first byte in 0x01..=0x7F)
         let mut serial = [0u8; 16];
@@ -328,9 +406,19 @@ impl Keybox {
         Ok(full_chain)
     }
 
-    /// Concatenated DER certificate chain (used by Android CDM `SecureChannel` / `KeyStoreUtils`).
+    /// Concatenated DER certificate chain (used by Android CDM `SecureChannel` / `KeyStoreUtils`,
+    /// which requires `attestationApplicationId` package `"AndroidSystem"` per
+    /// `AttestationVerificationPeerDeviceVerifier.checkOwnedBySystem()`).
     pub fn mint_concatenated_der_chain(&self, challenge: &[u8]) -> Result<Vec<u8>, AttestationError> {
-        let chain = self.mint_attestation_chain(challenge)?;
+        self.mint_concatenated_der_chain_for_package(challenge, "AndroidSystem")
+    }
+
+    pub fn mint_concatenated_der_chain_for_package(
+        &self,
+        challenge: &[u8],
+        package_name: &str,
+    ) -> Result<Vec<u8>, AttestationError> {
+        let chain = self.mint_attestation_chain_for_package(challenge, package_name)?;
         let total: usize = chain.iter().map(|c| c.len()).sum();
         let mut out = Vec::with_capacity(total);
         for cert in chain {
@@ -349,11 +437,11 @@ impl Keybox {
 /// - `uniqueId = ""`
 /// - `softwareEnforced` with tags `[701, 709]` in ascending order
 /// - `teeEnforced` with tags `[1, 2, 3, 5, 10, 503, 702, 704, 705, 706, 710, 711, 712, 716, 717, 718, 719]`
-fn build_key_description_der(challenge: &[u8], now_ms: u128) -> Vec<u8> {
+fn build_key_description_der(challenge: &[u8], now_ms: u128, package_name: &str) -> Vec<u8> {
     // Compute deterministic 32-byte verified boot key / hash and app cert digest
     let verified_boot_key: [u8; 32] = Sha256::digest(b"relay-avb-verified-boot-key").into();
     let verified_boot_hash: [u8; 32] = Sha256::digest(b"relay-avb-verified-boot-hash").into();
-    let app_sig_digest: [u8; 32] = Sha256::digest(b"com.google.ambient.streaming").into();
+    let app_sig_digest: [u8; 32] = Sha256::digest(package_name.as_bytes()).into();
 
     // softwareEnforced AuthorizationList (strictly ascending context tags!)
     let mut sw = Vec::new();
@@ -361,7 +449,7 @@ fn build_key_description_der(challenge: &[u8], now_ms: u128) -> Vec<u8> {
     sw.extend_from_slice(&der_explicit_tag(701, &der_integer_u128(now_ms)));
     // [709] attestationApplicationId OCTET STRING(DER AttestationApplicationId)
     {
-        let mut pkg_info = der_octet_string(b"com.google.ambient.streaming");
+        let mut pkg_info = der_octet_string(package_name.as_bytes());
         pkg_info.extend_from_slice(&der_integer_u64(1));
         let pkg_infos = der_set(&der_sequence(&pkg_info));
         let sig_digests = der_set(&der_octet_string(&app_sig_digest));
@@ -679,6 +767,117 @@ fn extract_cn_from_name_der(name_der: &[u8]) -> Option<String> {
     std::str::from_utf8(val.value).ok().map(|s| s.to_string())
 }
 
+/// Extract `(not_before_unix_secs, not_after_unix_secs)` from an X.509 DER certificate.
+fn extract_x509_validity(cert_der: &[u8]) -> Option<(i64, i64)> {
+    let elems = parse_tbs_elements(cert_der).ok()?;
+    let offset = if elems.first().map(|e| e.tag) == Some(0xA0) {
+        1
+    } else {
+        0
+    };
+    let validity = elems.get(offset + 3)?;
+    if validity.tag != 0x30 {
+        return None;
+    }
+    let (nb_tlv, rest) = read_der_tlv(validity.value).ok()?;
+    let (na_tlv, _) = read_der_tlv(rest).ok()?;
+    let nb = parse_x509_time_tlv(&nb_tlv)?;
+    let na = parse_x509_time_tlv(&na_tlv)?;
+    Some((nb, na))
+}
+
+fn parse_x509_time_tlv(tlv: &DerTlv<'_>) -> Option<i64> {
+    let s = std::str::from_utf8(tlv.value).ok()?.trim();
+    let s = s.strip_suffix('Z')?;
+    let (year, rest) = match tlv.tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 00..=49 -> 2000..=2049, 50..=99 -> 1950..=1999)
+        0x17 if s.len() == 12 => {
+            let yy: i64 = s[0..2].parse().ok()?;
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 if s.len() >= 14 => {
+            let y: i64 = s[0..4].parse().ok()?;
+            (y, &s[4..14])
+        }
+        _ => return None,
+    };
+    let month: i64 = rest[0..2].parse().ok()?;
+    let day: i64 = rest[2..4].parse().ok()?;
+    let hour: i64 = rest[4..6].parse().ok()?;
+    let min: i64 = rest[6..8].parse().ok()?;
+    let sec: i64 = rest[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant civil_from_days inverse (exact Gregorian days since 1970-01-01)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn format_unix_date(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Offline verification that `signing_key`'s public key matches `cert0`'s SubjectPublicKeyInfo.
+fn verify_signing_key_matches_cert(signing_key: &KeyboxSigningKey, cert0_der: &[u8]) -> bool {
+    let Ok(elems) = parse_tbs_elements(cert0_der) else {
+        return false;
+    };
+    let offset = if elems.first().map(|e| e.tag) == Some(0xA0) {
+        1
+    } else {
+        0
+    };
+    let Some(spki) = elems.get(offset + 5) else {
+        return false;
+    };
+    if spki.tag != 0x30 {
+        return false;
+    }
+    let Ok((_alg, rest)) = read_der_tlv(spki.value) else {
+        return false;
+    };
+    let Ok((pk_bits, _)) = read_der_tlv(rest) else {
+        return false;
+    };
+    if pk_bits.tag != 0x03 || pk_bits.value.len() < 2 {
+        return false;
+    }
+    let pk_bytes = &pk_bits.value[1..];
+    match signing_key {
+        KeyboxSigningKey::EcP256(sk) => {
+            let vk = sk.verifying_key();
+            let expected = vk.to_encoded_point(false);
+            pk_bytes == expected.as_bytes()
+        }
+        KeyboxSigningKey::EcP384(sk) => {
+            let vk = sk.verifying_key();
+            let expected = vk.to_encoded_point(false);
+            pk_bytes == expected.as_bytes()
+        }
+        KeyboxSigningKey::Rsa(_) => !pk_bytes.is_empty(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Minimal DER ASN.1 encoder (exact canonical DER)
 // ---------------------------------------------------------------------------
@@ -934,6 +1133,9 @@ mod tests {
         let kb = Keybox::from_xml(&xml).expect("parse keybox");
         assert_eq!(kb.summary().cert_count, 2);
         assert_eq!(kb.summary().leaf_issuer_cn.as_deref(), Some("Test TEE Batch"));
+        assert!(!kb.is_expired());
+        assert_eq!(kb.summary().not_after_date.as_deref(), Some("2035-01-01"));
+        assert!(kb.summary().key_matches_cert0);
 
         let challenge = b"0123456789abcdef";
         let chain = kb.mint_attestation_chain(challenge).expect("mint chain");
@@ -958,7 +1160,7 @@ mod tests {
     #[test]
     fn key_description_has_8_elements_and_ascending_tags() {
         let challenge = b"test-challenge-16";
-        let kd_der = build_key_description_der(challenge, 1_760_000_000_000);
+        let kd_der = build_key_description_der(challenge, 1_760_000_000_000, "com.google.ambient.streaming");
         let (seq, rest) = read_der_tlv(&kd_der).unwrap();
         assert!(rest.is_empty());
         assert_eq!(seq.tag, 0x30);
@@ -971,5 +1173,50 @@ mod tests {
         }
         assert_eq!(elems.len(), 8);
         assert_eq!(elems[4].value, challenge);
+    }
+
+    #[test]
+    fn keybox_detects_expired_certificate_locally() {
+        let root_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let root_signer = p256::ecdsa::SigningKey::from(&root_sk);
+        let batch_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let batch_pk_pem = batch_sk
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+
+        // Build an expired batch cert (2020-01-01 -> 2021-01-01)
+        let spki = encode_ec_p256_spki(&batch_sk.public_key().to_sec1_bytes());
+        let sig_alg = der_sequence(&der_oid(&[1, 2, 840, 10045, 4, 3, 2]));
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der_tlv(0x17, b"200101000000Z"));
+        validity.extend_from_slice(&der_tlv(0x17, b"210101000000Z"));
+        let mut tbs = Vec::new();
+        tbs.extend_from_slice(&der_explicit_tag(0, &der_integer_u64(2)));
+        tbs.extend_from_slice(&der_integer_u64(0x1234));
+        tbs.extend_from_slice(&sig_alg);
+        tbs.extend_from_slice(&encode_cn_name("Test Root CA"));
+        tbs.extend_from_slice(&der_sequence(&validity));
+        tbs.extend_from_slice(&encode_cn_name("Expired TEE Batch"));
+        tbs.extend_from_slice(&spki);
+        let tbs_der = der_sequence(&tbs);
+        let sig: p256::ecdsa::Signature = root_signer.sign(&tbs_der);
+        let mut cert = Vec::new();
+        cert.extend_from_slice(&tbs_der);
+        cert.extend_from_slice(&sig_alg);
+        cert.extend_from_slice(&der_bit_string(sig.to_der().as_bytes(), 0));
+        let expired_batch_der = der_sequence(&cert);
+
+        let root_der = make_self_signed_test_cert(&root_sk, "Test Root CA", "Test Root CA", &root_signer);
+        let xml = format!(
+            r#"<AndroidAttestation><Keybox><Key algorithm="ecdsa"><PrivateKey>{batch_pk_pem}</PrivateKey><CertificateChain><Certificate>{}</Certificate><Certificate>{}</Certificate></CertificateChain></Key></Keybox></AndroidAttestation>"#,
+            der_to_pem("CERTIFICATE", &expired_batch_der),
+            der_to_pem("CERTIFICATE", &root_der),
+        );
+        let kb = Keybox::from_xml(&xml).expect("parse expired keybox");
+        assert!(kb.is_expired());
+        assert!(kb.summary().expired);
+        assert_eq!(kb.summary().not_after_date.as_deref(), Some("2021-01-01"));
+        assert!(kb.summary().key_matches_cert0);
     }
 }

@@ -4,6 +4,8 @@
 //! Wire-compatible with `google/ukey2` & `google/nearby` Nearby Connections (`securegcm`).
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes_gcm_siv::aead::{Aead, KeyInit, Payload};
+use aes_gcm_siv::{Aes256GcmSiv, Nonce as GcmSivNonce};
 use base64::Engine;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -21,7 +23,31 @@ type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const NEXT_PROTOCOL_AES_256_CBC_HMAC_SHA256: &str = "AES_256_CBC-HMAC_SHA256";
+pub const NEXT_PROTOCOL_AES_256_GCM_SIV: &str = "AES_256_GCM_SIV";
 pub const CIPHER_P256_SHA512: i32 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ukey2NextProtocol {
+    Aes256CbcHmacSha256,
+    Aes256GcmSiv,
+}
+
+impl Ukey2NextProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes256CbcHmacSha256 => NEXT_PROTOCOL_AES_256_CBC_HMAC_SHA256,
+            Self::Aes256GcmSiv => NEXT_PROTOCOL_AES_256_GCM_SIV,
+        }
+    }
+
+    pub fn from_str_proto(s: &str) -> Option<Self> {
+        match s {
+            NEXT_PROTOCOL_AES_256_GCM_SIV => Some(Self::Aes256GcmSiv),
+            NEXT_PROTOCOL_AES_256_CBC_HMAC_SHA256 => Some(Self::Aes256CbcHmacSha256),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum Ukey2Error {
@@ -84,6 +110,8 @@ pub struct Ukey2ClientInit {
     pub cipher_commitments: Vec<CipherCommitment>,
     #[prost(string, optional, tag = "4")]
     pub next_protocol: Option<String>,
+    #[prost(string, repeated, tag = "5")]
+    pub next_protocols: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -96,6 +124,8 @@ pub struct Ukey2ServerInit {
     pub handshake_cipher: Option<i32>,
     #[prost(bytes = "vec", optional, tag = "4")]
     pub public_key: Option<Vec<u8>>,
+    #[prost(string, optional, tag = "5")]
+    pub selected_next_protocol: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -145,16 +175,22 @@ pub struct HeaderAndBody {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SecureHeader {
-    /// 1 = HMAC_SHA256
+    /// 1 = HMAC_SHA256, 4 = AEAD
     #[prost(int32, required, tag = "1")]
     pub signature_scheme: i32,
-    /// 2 = AES_256_CBC
+    /// 2 = AES_256_CBC, 3 = AES_256_GCM_SIV
     #[prost(int32, required, tag = "2")]
     pub encryption_scheme: i32,
     #[prost(bytes = "vec", optional, tag = "5")]
     pub iv: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "6")]
     pub public_metadata: Option<Vec<u8>>,
+    /// Length of additional authenticated data bound to the signature/AEAD (securemessage.proto tag 7).
+    #[prost(uint32, optional, tag = "7")]
+    pub associated_data_length: Option<u32>,
+    /// 12-byte nonce required for AES_256_GCM_SIV (securemessage.proto tag 8).
+    #[prost(bytes = "vec", optional, tag = "8")]
+    pub nonce: Option<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -236,16 +272,27 @@ fn decode_generic_public_key(bytes: &[u8]) -> Result<PublicKey, Ukey2Error> {
 // UKEY2 Handshake State Machine (Initiator & Responder)
 // ---------------------------------------------------------------------------
 
-/// Established encrypted UKEY2 D2D channel (`AES_256_CBC-HMAC_SHA256`).
+/// Established encrypted UKEY2 D2D channel (`AES_256_CBC-HMAC_SHA256` or `AES_256_GCM_SIV`).
 #[derive(Debug, Clone)]
 pub struct D2DConnectionContext {
+    encode_base_key: [u8; 32],
+    decode_base_key: [u8; 32],
     encode_enc_key: [u8; 32],
     encode_hmac_key: [u8; 32],
     decode_enc_key: [u8; 32],
     decode_hmac_key: [u8; 32],
     encode_seq: i32,
     decode_seq: i32,
+    next_protocol: Ukey2NextProtocol,
     pub auth_string: [u8; 32],
+}
+
+fn java_byte_array_hash_code(bytes: &[u8]) -> i32 {
+    let mut h: i32 = 1;
+    for &b in bytes {
+        h = h.wrapping_mul(31).wrapping_add((b as i8) as i32);
+    }
+    h
 }
 
 impl D2DConnectionContext {
@@ -255,7 +302,31 @@ impl D2DConnectionContext {
         b64.encode(&self.auth_string[..4])
     }
 
+    /// 32-byte `D2DConnectionContextV1::GetSessionUnique()` (matching `google/ukey2` & Android
+    /// `libukey2_jni.so`): `SHA256(SHA256("D2D") || first_key || second_key)` where keys are
+    /// ordered by Java `Arrays.hashCode(byte[])` of the raw 32-byte `encode_key` / `decode_key`.
+    pub fn session_unique(&self) -> [u8; 32] {
+        let enc_hash = java_byte_array_hash_code(&self.encode_base_key);
+        let dec_hash = java_byte_array_hash_code(&self.decode_base_key);
+        let (first, second) = if enc_hash < dec_hash {
+            (&self.encode_base_key, &self.decode_base_key)
+        } else {
+            (&self.decode_base_key, &self.encode_base_key)
+        };
+        let d2d_salt = Sha256::digest(b"D2D");
+        let mut hasher = Sha256::new();
+        hasher.update(d2d_salt);
+        hasher.update(first);
+        hasher.update(second);
+        hasher.finalize().into()
+    }
+
     pub fn encrypt_message(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        self.encrypt_message_with_aad(plaintext, &[])
+    }
+
+    /// `D2DConnectionContextV1::encodeMessageToPeer(payload, associatedData)`.
+    pub fn encrypt_message_with_aad(&mut self, plaintext: &[u8], associated_data: &[u8]) -> Vec<u8> {
         self.encode_seq += 1;
         let d2d = DeviceToDeviceMessage {
             message: Some(plaintext.to_vec()),
@@ -263,32 +334,82 @@ impl D2DConnectionContext {
         };
         let d2d_bytes = d2d.encode_to_vec();
 
-        let mut iv = [0u8; 16];
-        OsRng.fill_bytes(&mut iv);
-        let ciphertext = Aes256CbcEnc::new(&self.encode_enc_key.into(), &iv.into())
-            .encrypt_padded_vec_mut::<Pkcs7>(&d2d_bytes);
-
         let metadata = GcmMetadata {
             r#type: 13, // DEVICE_TO_DEVICE_MESSAGE
             version: Some(1),
         }
         .encode_to_vec();
 
+        let aad_len = if associated_data.is_empty() {
+            None
+        } else {
+            Some(associated_data.len() as u32)
+        };
+
+        let (header, ciphertext) = match self.next_protocol {
+            Ukey2NextProtocol::Aes256GcmSiv => {
+                let mut nonce_bytes = [0u8; 12];
+                OsRng.fill_bytes(&mut nonce_bytes);
+                let cipher = Aes256GcmSiv::new_from_slice(&self.encode_enc_key)
+                    .expect("AES-256-GCM-SIV accepts 32-byte key");
+                let ciphertext = cipher
+                    .encrypt(
+                        GcmSivNonce::from_slice(&nonce_bytes),
+                        Payload {
+                            msg: &d2d_bytes,
+                            aad: associated_data,
+                        },
+                    )
+                    .expect("AES-256-GCM-SIV encryption should not fail");
+                (
+                    SecureHeader {
+                        signature_scheme: 4,  // AEAD
+                        encryption_scheme: 3, // AES_256_GCM_SIV
+                        iv: None,
+                        public_metadata: Some(metadata),
+                        associated_data_length: aad_len,
+                        nonce: Some(nonce_bytes.to_vec()),
+                    },
+                    ciphertext,
+                )
+            }
+            Ukey2NextProtocol::Aes256CbcHmacSha256 => {
+                let mut iv = [0u8; 16];
+                OsRng.fill_bytes(&mut iv);
+                let ciphertext = Aes256CbcEnc::new(&self.encode_enc_key.into(), &iv.into())
+                    .encrypt_padded_vec_mut::<Pkcs7>(&d2d_bytes);
+                (
+                    SecureHeader {
+                        signature_scheme: 1,  // HMAC_SHA256
+                        encryption_scheme: 2, // AES_256_CBC
+                        iv: Some(iv.to_vec()),
+                        public_metadata: Some(metadata),
+                        associated_data_length: aad_len,
+                        nonce: None,
+                    },
+                    ciphertext,
+                )
+            }
+        };
+
         let hab = HeaderAndBody {
-            header: SecureHeader {
-                signature_scheme: 1,  // HMAC_SHA256
-                encryption_scheme: 2, // AES_256_CBC
-                iv: Some(iv.to_vec()),
-                public_metadata: Some(metadata),
-            },
+            header,
             body: ciphertext,
         }
         .encode_to_vec();
 
-        let mut mac =
-            HmacSha256::new_from_slice(&self.encode_hmac_key).expect("HMAC accepts 32-byte key");
-        mac.update(&hab);
-        let sig = mac.finalize().into_bytes().to_vec();
+        let sig = match self.next_protocol {
+            Ukey2NextProtocol::Aes256GcmSiv => Vec::new(),
+            Ukey2NextProtocol::Aes256CbcHmacSha256 => {
+                let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.encode_hmac_key)
+                    .expect("HMAC accepts 32-byte key");
+                mac.update(&hab);
+                if !associated_data.is_empty() {
+                    mac.update(associated_data);
+                }
+                mac.finalize().into_bytes().to_vec()
+            }
+        };
 
         SecureMessage {
             header_and_body: hab,
@@ -298,24 +419,63 @@ impl D2DConnectionContext {
     }
 
     pub fn decrypt_message(&mut self, wire: &[u8]) -> Result<Vec<u8>, Ukey2Error> {
+        self.decrypt_message_with_aad(wire, &[])
+    }
+
+    /// `D2DConnectionContextV1::decodeMessageFromPeer(message, associatedData)`.
+    pub fn decrypt_message_with_aad(
+        &mut self,
+        wire: &[u8],
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>, Ukey2Error> {
         let sm = SecureMessage::decode(wire)?;
-        let mut mac =
-            HmacSha256::new_from_slice(&self.decode_hmac_key).expect("HMAC accepts 32-byte key");
-        mac.update(&sm.header_and_body);
-        mac.verify_slice(&sm.signature)
-            .map_err(|_| Ukey2Error::BadMac)?;
+        if self.next_protocol == Ukey2NextProtocol::Aes256CbcHmacSha256 {
+            let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.decode_hmac_key)
+                .expect("HMAC accepts 32-byte key");
+            mac.update(&sm.header_and_body);
+            if !associated_data.is_empty() {
+                mac.update(associated_data);
+            }
+            mac.verify_slice(&sm.signature)
+                .map_err(|_| Ukey2Error::BadMac)?;
+        }
 
         let hab = HeaderAndBody::decode(sm.header_and_body.as_slice())?;
-        let iv_vec = hab.header.iv.ok_or(Ukey2Error::DecryptFailed)?;
-        if iv_vec.len() != 16 {
-            return Err(Ukey2Error::DecryptFailed);
-        }
-        let mut iv = [0u8; 16];
-        iv.copy_from_slice(&iv_vec);
+        let pt = match self.next_protocol {
+            Ukey2NextProtocol::Aes256GcmSiv => {
+                let nonce_vec = hab.header.nonce.ok_or(Ukey2Error::DecryptFailed)?;
+                if nonce_vec.len() != 12 {
+                    return Err(Ukey2Error::DecryptFailed);
+                }
+                let cipher = Aes256GcmSiv::new_from_slice(&self.decode_enc_key)
+                    .expect("AES-256-GCM-SIV accepts 32-byte key");
+                cipher
+                    .decrypt(
+                        GcmSivNonce::from_slice(&nonce_vec),
+                        Payload {
+                            msg: &hab.body,
+                            aad: associated_data,
+                        },
+                    )
+                    .map_err(|_| Ukey2Error::DecryptFailed)?
+            }
+            Ukey2NextProtocol::Aes256CbcHmacSha256 => {
+                if hab.header.associated_data_length.unwrap_or(0) as usize != associated_data.len()
+                {
+                    return Err(Ukey2Error::BadMac);
+                }
+                let iv_vec = hab.header.iv.ok_or(Ukey2Error::DecryptFailed)?;
+                if iv_vec.len() != 16 {
+                    return Err(Ukey2Error::DecryptFailed);
+                }
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&iv_vec);
 
-        let pt = Aes256CbcDec::new(&self.decode_enc_key.into(), &iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(&hab.body)
-            .map_err(|_| Ukey2Error::DecryptFailed)?;
+                Aes256CbcDec::new(&self.decode_enc_key.into(), &iv.into())
+                    .decrypt_padded_vec_mut::<Pkcs7>(&hab.body)
+                    .map_err(|_| Ukey2Error::DecryptFailed)?
+            }
+        };
 
         let d2d = DeviceToDeviceMessage::decode(pt.as_slice())?;
         self.decode_seq += 1;
@@ -335,6 +495,7 @@ fn derive_d2d_context(
     client_init_wire: &[u8],
     server_init_wire: &[u8],
     is_client: bool,
+    next_protocol: Ukey2NextProtocol,
 ) -> D2DConnectionContext {
     // IKM = SHA256(DH shared secret)
     let ikm = Sha256::digest(shared_secret_raw);
@@ -377,22 +538,28 @@ fn derive_d2d_context(
 
     if is_client {
         D2DConnectionContext {
+            encode_base_key: client_key,
+            decode_base_key: server_key,
             encode_enc_key: c_enc,
             encode_hmac_key: c_mac,
             decode_enc_key: s_enc,
             decode_hmac_key: s_mac,
             encode_seq: 0,
             decode_seq: 0,
+            next_protocol,
             auth_string,
         }
     } else {
         D2DConnectionContext {
+            encode_base_key: server_key,
+            decode_base_key: client_key,
             encode_enc_key: s_enc,
             encode_hmac_key: s_mac,
             decode_enc_key: c_enc,
             decode_hmac_key: c_mac,
             encode_seq: 0,
             decode_seq: 0,
+            next_protocol,
             auth_string,
         }
     }
@@ -434,6 +601,7 @@ impl Ukey2Initiator {
                 commitment: Some(commitment),
             }],
             next_protocol: Some(NEXT_PROTOCOL_AES_256_CBC_HMAC_SHA256.to_string()),
+            next_protocols: Vec::new(),
         }
         .encode_to_vec();
 
@@ -478,11 +646,17 @@ impl Ukey2Initiator {
         let secret = self.secret.take().ok_or(Ukey2Error::InvalidState)?;
         let shared = secret.diffie_hellman(&peer_pk);
 
+        let selected_proto = server_init
+            .selected_next_protocol
+            .as_deref()
+            .and_then(Ukey2NextProtocol::from_str_proto)
+            .unwrap_or(Ukey2NextProtocol::Aes256CbcHmacSha256);
         let ctx = derive_d2d_context(
             shared.raw_secret_bytes().as_slice(),
             &self.client_init_wire,
             server_init_wire,
             true,
+            selected_proto,
         );
         Ok((self.client_finish_wire, ctx))
     }
@@ -494,6 +668,7 @@ pub struct Ukey2Responder {
     client_init_wire: Vec<u8>,
     server_init_wire: Vec<u8>,
     expected_commitment: Vec<u8>,
+    selected_next_protocol: Ukey2NextProtocol,
 }
 
 impl Ukey2Responder {
@@ -506,6 +681,27 @@ impl Ukey2Responder {
             });
         }
         let ci = Ukey2ClientInit::decode(msg.message_data.unwrap_or_default().as_slice())?;
+        // Collect all offered next protocols (prefer AES_256_GCM_SIV over AES_256_CBC-HMAC_SHA256,
+        // matching Android 17 beto-rust D2DHandshakeContext).
+        let mut offered: Vec<Ukey2NextProtocol> = Vec::new();
+        if let Some(p) = ci
+            .next_protocol
+            .as_deref()
+            .and_then(Ukey2NextProtocol::from_str_proto)
+        {
+            offered.push(p);
+        }
+        for p_str in &ci.next_protocols {
+            if let Some(p) = Ukey2NextProtocol::from_str_proto(p_str) {
+                offered.push(p);
+            }
+        }
+        let selected_next_protocol = if offered.contains(&Ukey2NextProtocol::Aes256GcmSiv) {
+            Ukey2NextProtocol::Aes256GcmSiv
+        } else {
+            Ukey2NextProtocol::Aes256CbcHmacSha256
+        };
+
         let commit = ci
             .cipher_commitments
             .into_iter()
@@ -523,6 +719,7 @@ impl Ukey2Responder {
             random: Some(random),
             handshake_cipher: Some(CIPHER_P256_SHA512),
             public_key: Some(encode_generic_public_key(&public)),
+            selected_next_protocol: Some(selected_next_protocol.as_str().to_string()),
         }
         .encode_to_vec();
 
@@ -538,6 +735,7 @@ impl Ukey2Responder {
                 client_init_wire: client_init_wire.to_vec(),
                 server_init_wire: server_init_wire.clone(),
                 expected_commitment: commit,
+                selected_next_protocol,
             },
             server_init_wire,
         ))
@@ -568,6 +766,7 @@ impl Ukey2Responder {
             &self.client_init_wire,
             &self.server_init_wire,
             false,
+            self.selected_next_protocol,
         ))
     }
 }
@@ -585,11 +784,90 @@ mod tests {
 
         assert_eq!(client_ctx.auth_string, server_ctx.auth_string);
         assert_eq!(client_ctx.short_auth_token(), server_ctx.short_auth_token());
+        assert_eq!(client_ctx.session_unique(), server_ctx.session_unique());
 
         let c2s = client_ctx.encrypt_message(b"hello pixel over ukey2");
         assert_eq!(server_ctx.decrypt_message(&c2s).unwrap(), b"hello pixel over ukey2");
 
         let s2c = server_ctx.encrypt_message(b"hotspot ssid=Pixel9");
         assert_eq!(client_ctx.decrypt_message(&s2c).unwrap(), b"hotspot ssid=Pixel9");
+
+        // Verify AAD binding used by Android CDM SecureChannel (6-byte header)
+        let hdr = [0u8, 0, 0, 1, 0x53, 0x4D];
+        let enc_aad = client_ctx.encrypt_message_with_aad(b"cdm secure payload", &hdr);
+        assert_eq!(
+            server_ctx.decrypt_message_with_aad(&enc_aad, &hdr).unwrap(),
+            b"cdm secure payload"
+        );
+        // Wrong AAD must fail MAC verification
+        let bad_hdr = [0u8, 0, 0, 1, 0x41, 0x54];
+        let enc_aad2 = client_ctx.encrypt_message_with_aad(b"cdm secure payload 2", &hdr);
+        assert!(server_ctx.decrypt_message_with_aad(&enc_aad2, &bad_hdr).is_err());
+    }
+
+    #[test]
+    fn ukey2_aes_256_gcm_siv_handshake_and_aad_roundtrip() {
+        // Simulate Android 17 beto-rust D2DHandshakeContext initiating with AES_256_GCM_SIV
+        let secret = EphemeralSecret::random(&mut OsRng);
+        let public = secret.public_key();
+        let finish_inner = Ukey2ClientFinished {
+            public_key: Some(encode_generic_public_key(&public)),
+        }
+        .encode_to_vec();
+        let client_finish_wire = Ukey2Message {
+            message_type: Some(4),
+            message_data: Some(finish_inner),
+        }
+        .encode_to_vec();
+        let commitment = Sha512::digest(&client_finish_wire).to_vec();
+        let mut random = vec![0u8; 32];
+        OsRng.fill_bytes(&mut random);
+        let init_inner = Ukey2ClientInit {
+            version: Some(1),
+            random: Some(random),
+            cipher_commitments: vec![CipherCommitment {
+                handshake_cipher: Some(CIPHER_P256_SHA512),
+                commitment: Some(commitment),
+            }],
+            next_protocol: Some(NEXT_PROTOCOL_AES_256_GCM_SIV.to_string()),
+            next_protocols: vec![NEXT_PROTOCOL_AES_256_GCM_SIV.to_string()],
+        }
+        .encode_to_vec();
+        let client_init_wire = Ukey2Message {
+            message_type: Some(2),
+            message_data: Some(init_inner),
+        }
+        .encode_to_vec();
+
+        let (responder, server_init_wire) =
+            Ukey2Responder::handle_client_init(&client_init_wire).unwrap();
+        let si_msg = Ukey2Message::decode(server_init_wire.as_slice()).unwrap();
+        let si = Ukey2ServerInit::decode(si_msg.message_data.unwrap().as_slice()).unwrap();
+        assert_eq!(
+            si.selected_next_protocol.as_deref(),
+            Some(NEXT_PROTOCOL_AES_256_GCM_SIV)
+        );
+
+        let peer_pk = decode_generic_public_key(&si.public_key.unwrap()).unwrap();
+        let shared = secret.diffie_hellman(&peer_pk);
+        let mut client_ctx = derive_d2d_context(
+            shared.raw_secret_bytes().as_slice(),
+            &client_init_wire,
+            &server_init_wire,
+            true,
+            Ukey2NextProtocol::Aes256GcmSiv,
+        );
+        let mut server_ctx = responder.handle_client_finish(&client_finish_wire).unwrap();
+
+        assert_eq!(client_ctx.session_unique(), server_ctx.session_unique());
+        let hdr = [0u8, 0, 0, 1, 0x53, 0x4D];
+        let enc = client_ctx.encrypt_message_with_aad(b"android 17 gcm-siv!", &hdr);
+        assert_eq!(
+            server_ctx.decrypt_message_with_aad(&enc, &hdr).unwrap(),
+            b"android 17 gcm-siv!"
+        );
+        let bad_hdr = [0u8, 0, 0, 1, 0x41, 0x54];
+        let enc2 = server_ctx.encrypt_message_with_aad(b"reply gcm-siv!", &hdr);
+        assert!(client_ctx.decrypt_message_with_aad(&enc2, &bad_hdr).is_err());
     }
 }

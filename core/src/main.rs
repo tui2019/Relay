@@ -13,7 +13,7 @@ use relay_core::continuity::{
     TaskContinuityMessage,
 };
 use relay_core::devicelink::{
-    CompanionTransportBoolMsg, CompanionTransportCapabilityMsg, DeviceLinkChunkReassembler,
+    CompanionTransportBoolMsg, CompanionTransportCapabilities, DeviceLinkChunkReassembler,
     DeviceLinkEvent, DeviceLinkSession, SERVICE_COMPANION_TRANSPORT, SERVICE_NOTIFICATION_SYNC,
     SERVICE_QUICK_ACCESS,
 };
@@ -1523,7 +1523,7 @@ async fn run_ble_weave_session(
                                                                                     outgoing_dl.push(DeviceLinkSession::build_stream_data(
                                                                                         caps_id,
                                                                                         SERVICE_COMPANION_TRANSPORT,
-                                                                                        CompanionTransportCapabilityMsg { capability: Some(1) }.encode_to_vec(),
+                                                                                        CompanionTransportCapabilities { capabilities: vec![0, 1, 2, 3] }.encode_to_vec(),
                                                                                     ));
                                                                                     let (data_id, data_start) = dl_session.build_stream_start(
                                                                                         SERVICE_COMPANION_TRANSPORT,

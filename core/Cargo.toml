@@ -21,6 +21,7 @@ path = "src/bin/relay_daemon.rs"
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+aes-gcm-siv = "0.11"
 base64 = "0.22"
 bytes = "1.7"
 cbc = { version = "0.1", features = ["std"] }

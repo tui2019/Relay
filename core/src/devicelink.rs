@@ -336,21 +336,44 @@ pub struct AttestationInfo {
 }
 
 // ---------------------------------------------------------------------------
-// CompanionTransportService RPC protobufs (`kzc.java`, `kzn.java`, `lau.java`)
+// CompanionTransportService RPC protobufs (`kzn`, `kzc`, `kzb`, `kyy`, `kyx`, `kyz`)
 // ---------------------------------------------------------------------------
 
-/// `kzn.java`: `CanFormCompanionTransportWithDevice` request/response (`isDebuggable` / `canForm`).
+/// `kyx.java`: `CompanionTransportService.ExchangeCapabilities` capability enum.
+pub const CAPABILITY_DND_SYNC: i32 = 0;
+pub const CAPABILITY_CLIPBOARD_SYNC: i32 = 1;
+pub const CAPABILITY_TASK_HANDOFF: i32 = 2;
+pub const CAPABILITY_APP_CAST: i32 = 3;
+
+/// `kzb.java`: `CanFormCompanionTransportWithDevice` result enum.
+pub const CAN_FORM_RESULT_SUPPORTED: i32 = 1;
+
+/// `kzn.java`: `CanFormCompanionTransportWithDevice` request (`is_debuggable = false` for retail `user` builds).
 #[derive(Clone, PartialEq, Message)]
 pub struct CompanionTransportBoolMsg {
     #[prost(bool, optional, tag = "1")]
     pub value: Option<bool>,
 }
 
-/// `kzc.java`: `ExchangeCapabilities` capability bitmask/enum.
+/// `kzc.java`: `CanFormCompanionTransportWithDevice` response (`result = 1` = `SUPPORTED`).
 #[derive(Clone, PartialEq, Message)]
-pub struct CompanionTransportCapabilityMsg {
+pub struct CanFormCompanionTransportResponse {
     #[prost(int32, optional, tag = "1")]
-    pub capability: Option<i32>,
+    pub result: Option<i32>,
+}
+
+/// `kyy.java`: `ExchangeCapabilities` bidi stream message (`repeated Capability capabilities = 1`).
+#[derive(Clone, PartialEq, Message)]
+pub struct CompanionTransportCapabilities {
+    #[prost(int32, repeated, tag = "1")]
+    pub capabilities: Vec<i32>,
+}
+
+/// `kyz.java`: `StartDataTransfer` bidi stream chunk (`bytes data = 1`).
+#[derive(Clone, PartialEq, Message)]
+pub struct CompanionTransportDataChunk {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub data: Option<Vec<u8>>,
 }
 
 // ---------------------------------------------------------------------------

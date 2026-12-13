@@ -1,5 +1,6 @@
 pub mod appcast;
 pub mod attestation;
+pub mod cdm;
 pub mod continuity;
 pub mod devicelink;
 pub mod dtdi;

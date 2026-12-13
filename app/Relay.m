@@ -2,6 +2,8 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
 #import <FileProvider/FileProvider.h>
+#import <Intents/Intents.h>
+#import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
@@ -890,11 +892,31 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) NSNumber *lastSyncUnix;
 @property (nonatomic, assign) BOOL keyboxLoaded;
 @property (nonatomic, copy) NSString *keyboxSummary;
+@property (nonatomic, assign) BOOL keyboxExpired;
+@property (nonatomic, copy) NSString *keyboxExpiresAt;
 @property (nonatomic, assign) BOOL attestationSent;
 @property (nonatomic, assign) BOOL appcastAvailable;
 @property (nonatomic, assign) BOOL appcastActive;
+@property (nonatomic, copy) NSArray<NSDictionary *> *availableDevices;
+@property (nonatomic, copy) NSString *preferredDevice;
 @property (nonatomic, strong) NSMutableSet<NSString *> *seenNotificationKeys;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *notifIdToKey;
+@property (nonatomic, strong) NSTimer *clipboardPollTimer;
+@property (nonatomic, assign) NSInteger lastPasteboardChangeCount;
+@property (nonatomic, copy) NSString *lastSyncedClipboardText;
+@property (nonatomic, strong) NSTimer *focusPollTimer;
+@property (nonatomic, strong) NSNumber *lastKnownMacFocused;
+@property (nonatomic, assign) NSTimeInterval suppressMacFocusSyncUntil;
+@property (nonatomic, assign) BOOL dndShortcutsChecked;
+@property (nonatomic, assign) BOOL hasRelayDndOnShortcut;
+@property (nonatomic, assign) BOOL hasRelayDndOffShortcut;
+@property (nonatomic, assign) BOOL appcastWaitTimedOut;
+@property (nonatomic, strong) NSTimer *appcastWaitTimer;
+@property (nonatomic, strong) nw_path_monitor_t pathMonitor;
+@property (nonatomic, assign) BOOL hasSeenInitialNetworkPath;
+@property (nonatomic, assign) BOOL lastPathSatisfied;
+@property (nonatomic, assign) BOOL lastPathUsesWifi;
+@property (nonatomic, assign) BOOL isTerminating;
 
 - (NSImage *)iconForPackage:(NSString *)pkg label:(NSString *)label size:(CGFloat)size;
 - (NSString *)labelForPackage:(NSString *)pkg;
@@ -907,6 +929,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 - (void)onConnectPhoneWifi:(id)sender;
 - (void)onRefreshStatus:(id)sender;
 - (void)onReconnect:(id)sender;
+- (void)onSelectDevice:(nullable NSString *)deviceName;
 - (void)onOpenFinderFiles:(id)sender;
 - (void)onImportKeybox:(id)sender;
 - (void)onClearKeybox:(id)sender;
@@ -950,6 +973,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) NSProgressIndicator *loadingSpinner;
 @property (nonatomic, strong) NSImageView *placeholderIcon;
 @property (nonatomic, strong) NSTextField *placeholderLabel;
+@property (nonatomic, strong) NSTextField *placeholderSubtitle;
 @property (nonatomic, strong) NSButton *importKeyboxCta;
 
 // Settings scroll view
@@ -1162,14 +1186,22 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     self.placeholderLabel = [NSTextField labelWithString:@"Loading apps…"];
     self.placeholderLabel.frame = NSMakeRect(20, appsH * 0.5 - 20, kPopoverWidth - 40, 18);
     self.placeholderLabel.alignment = NSTextAlignmentCenter;
-    self.placeholderLabel.font = [NSFont systemFontOfSize:11.5];
-    self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
+    self.placeholderLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    self.placeholderLabel.textColor = [NSColor labelColor];
     [self.appsPlaceholderArea addSubview:self.placeholderLabel];
+
+    self.placeholderSubtitle = [NSTextField labelWithString:@""];
+    self.placeholderSubtitle.frame = NSMakeRect(20, appsH * 0.5 - 38, kPopoverWidth - 40, 16);
+    self.placeholderSubtitle.alignment = NSTextAlignmentCenter;
+    self.placeholderSubtitle.font = [NSFont systemFontOfSize:11.0];
+    self.placeholderSubtitle.textColor = [NSColor secondaryLabelColor];
+    self.placeholderSubtitle.hidden = YES;
+    [self.appsPlaceholderArea addSubview:self.placeholderSubtitle];
 
     self.importKeyboxCta = [NSButton buttonWithTitle:@"Import keybox.xml…" target:self action:@selector(tapImportKeybox:)];
     self.importKeyboxCta.bezelStyle = NSBezelStyleRounded;
     self.importKeyboxCta.controlSize = NSControlSizeSmall;
-    self.importKeyboxCta.frame = NSMakeRect((kPopoverWidth - 150) * 0.5, appsH * 0.5 - 52, 150, 24);
+    self.importKeyboxCta.frame = NSMakeRect((kPopoverWidth - 160) * 0.5, appsH * 0.5 - 70, 160, 24);
     self.importKeyboxCta.hidden = YES;
     [self.appsPlaceholderArea addSubview:self.importKeyboxCta];
 
@@ -1462,23 +1494,79 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     } else {
         self.appsLoadedArea.hidden = YES;
         self.appsPlaceholderArea.hidden = NO;
-        if (a.deviceLinkConnected && a.keyboxLoaded) {
+        void (^setIcon)(NSString *, NSColor *) = ^(NSString *sym, NSColor *tint) {
+            NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@""];
+            img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:20 weight:NSFontWeightRegular]];
+            self.placeholderIcon.image = img;
+            self.placeholderIcon.contentTintColor = tint;
+            self.placeholderIcon.hidden = NO;
+        };
+
+        if (a.deviceLinkConnected && a.keyboxLoaded && a.keyboxExpired) {
+            self.loadingSpinner.hidden = YES;
+            [self.loadingSpinner stopAnimation:nil];
+            setIcon(@"exclamationmark.triangle.fill", [NSColor systemOrangeColor]);
+            self.placeholderLabel.stringValue = @"Keybox expired";
+            self.placeholderLabel.textColor = [NSColor labelColor];
+            self.placeholderSubtitle.stringValue = a.keyboxExpiresAt.length > 0
+                ? [NSString stringWithFormat:@"Expired %@ · App mirroring paused", a.keyboxExpiresAt]
+                : @"Replace keybox.xml to resume app mirroring";
+            self.placeholderSubtitle.hidden = NO;
+            self.importKeyboxCta.title = @"Replace keybox.xml…";
+            self.importKeyboxCta.hidden = NO;
+        } else if (a.deviceLinkConnected && !a.keyboxLoaded) {
+            self.loadingSpinner.hidden = YES;
+            [self.loadingSpinner stopAnimation:nil];
+            setIcon(@"key.fill", [NSColor.secondaryLabelColor colorWithAlphaComponent:0.80]);
+            self.placeholderLabel.stringValue = @"App mirroring needs a keybox";
+            self.placeholderLabel.textColor = [NSColor labelColor];
+            self.placeholderSubtitle.stringValue = @"Files and notifications are active";
+            self.placeholderSubtitle.hidden = NO;
+            self.importKeyboxCta.title = @"Import keybox.xml…";
+            self.importKeyboxCta.hidden = NO;
+        } else if (a.deviceLinkConnected && a.keyboxLoaded && !a.appcastAvailable && a.appcastWaitTimedOut) {
+            self.loadingSpinner.hidden = YES;
+            [self.loadingSpinner stopAnimation:nil];
+            setIcon(@"exclamationmark.triangle.fill", [NSColor systemOrangeColor]);
+            self.placeholderLabel.stringValue = @"App mirroring unavailable";
+            self.placeholderLabel.textColor = [NSColor labelColor];
+            self.placeholderSubtitle.stringValue = @"Keybox may be revoked or setup needed";
+            self.placeholderSubtitle.hidden = NO;
+            self.importKeyboxCta.title = @"Replace keybox.xml…";
+            self.importKeyboxCta.hidden = NO;
+        } else if (a.deviceLinkConnected && a.keyboxLoaded) {
             self.loadingSpinner.hidden = NO;
             [self.loadingSpinner startAnimation:nil];
             self.placeholderIcon.hidden = YES;
             self.placeholderLabel.stringValue = @"Loading apps…";
+            self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
+            self.placeholderSubtitle.hidden = YES;
             self.importKeyboxCta.hidden = YES;
-        } else if (a.deviceLinkConnected && !a.keyboxLoaded) {
+        } else if (a.bleNearby && a.hotspotActive) {
             self.loadingSpinner.hidden = YES;
             [self.loadingSpinner stopAnimation:nil];
+            setIcon(@"personalhotspot", [NSColor systemGreenColor]);
+            self.placeholderLabel.stringValue = @"Connected via Instant Hotspot";
+            self.placeholderLabel.textColor = [NSColor labelColor];
+            self.placeholderSubtitle.stringValue = @"App mirroring requires shared Wi-Fi";
+            self.placeholderSubtitle.hidden = NO;
+            self.importKeyboxCta.hidden = YES;
+        } else if (a.bleNearby) {
+            self.loadingSpinner.hidden = NO;
+            [self.loadingSpinner startAnimation:nil];
             self.placeholderIcon.hidden = YES;
-            self.placeholderLabel.stringValue = @"Import keybox.xml to mirror apps";
-            self.importKeyboxCta.hidden = NO;
+            self.placeholderLabel.stringValue = [NSString stringWithFormat:@"Connecting to %@…", a.deviceName ?: @"phone"];
+            self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
+            self.placeholderSubtitle.stringValue = @"Upgrading BLE to Wi-Fi LAN";
+            self.placeholderSubtitle.hidden = NO;
+            self.importKeyboxCta.hidden = YES;
         } else {
             self.loadingSpinner.hidden = YES;
             [self.loadingSpinner stopAnimation:nil];
-            self.placeholderIcon.hidden = NO;
+            setIcon(@"iphone.slash", [NSColor.secondaryLabelColor colorWithAlphaComponent:0.75]);
             self.placeholderLabel.stringValue = [NSString stringWithFormat:@"Searching for %@…", a.deviceName ?: @"phone"];
+            self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
+            self.placeholderSubtitle.hidden = YES;
             self.importKeyboxCta.hidden = YES;
         }
     }
@@ -1776,12 +1864,70 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     }
     addSection(@"CONNECTION", connRows);
 
+    // 1b. TARGET DEVICE (only shown when multiple Android devices exist)
+    if (a.availableDevices.count > 1) {
+        NSMutableArray<NSView *> *devRows = [NSMutableArray array];
+        BOOL isAuto = (a.preferredDevice.length == 0);
+        NSString *autoSym = isAuto ? @"checkmark.circle.fill" : @"sparkles";
+        NSString *autoTitle = isAuto ? @"Automatic (Prefer Phone)" : @"Automatic (Prefer Phone)";
+        RelayHoverButton *autoBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        autoBtn.cornerRadius = 6.0;
+        [autoBtn configureIcon:autoSym
+                     iconColor:isAuto ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor]
+                      iconSize:11.5
+                         title:autoTitle
+                    titleColor:[NSColor labelColor]
+                      fontSize:12.0
+                        weight:isAuto ? NSFontWeightMedium : NSFontWeightRegular
+                      centered:NO];
+        autoBtn.onClick = ^{
+            [weakSelf.app onSelectDevice:nil];
+        };
+        [devRows addObject:autoBtn];
+
+        for (NSDictionary *dev in a.availableDevices) {
+            NSString *name = [dev[@"name"] isKindOfClass:[NSString class]] ? dev[@"name"] : @"";
+            if (name.length == 0) continue;
+            NSString *ff = [dev[@"form_factor"] isKindOfClass:[NSString class]] ? dev[@"form_factor"] : @"phone";
+            BOOL isSelected = (a.preferredDevice.length > 0 && [a.preferredDevice isEqualToString:name]);
+            NSString *sym = isSelected
+                ? @"checkmark.circle.fill"
+                : ([ff isEqualToString:@"tablet"] ? @"ipad" : @"iphone");
+            RelayHoverButton *btn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+            btn.cornerRadius = 6.0;
+            [btn configureIcon:sym
+                     iconColor:isSelected ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor]
+                      iconSize:11.5
+                         title:name
+                    titleColor:[NSColor labelColor]
+                      fontSize:12.0
+                        weight:isSelected ? NSFontWeightMedium : NSFontWeightRegular
+                      centered:NO];
+            btn.onClick = ^{
+                [weakSelf.app onSelectDevice:name];
+            };
+            [devRows addObject:btn];
+        }
+        addSection(@"TARGET DEVICE", devRows);
+    }
+
     // 2. ATTESTATION KEYBOX
     NSMutableArray<NSView *> *kbRows = [NSMutableArray array];
     if (a.keyboxLoaded) {
-        NSString *kbInfo = a.keyboxSummary.length > 0 ? a.keyboxSummary : @"Loaded";
-        NSString *attState = a.attestationSent ? @" · Verified" : @"";
-        [kbRows addObject:makeInfoRow(@"checkmark.seal.fill", [NSColor systemGreenColor], [NSString stringWithFormat:@"%@%@", kbInfo, attState])];
+        if (a.keyboxExpired) {
+            NSString *expLabel = a.keyboxExpiresAt.length > 0
+                ? [NSString stringWithFormat:@"Expired %@ — replace keybox.xml", a.keyboxExpiresAt]
+                : @"Expired — replace keybox.xml";
+            [kbRows addObject:makeInfoRow(@"exclamationmark.triangle.fill", [NSColor systemOrangeColor], expLabel)];
+        } else {
+            NSString *validLabel = a.keyboxExpiresAt.length > 0
+                ? [NSString stringWithFormat:@"Valid until %@", a.keyboxExpiresAt]
+                : @"Keybox loaded";
+            if (a.attestationSent) {
+                validLabel = [NSString stringWithFormat:@"%@ · Active", validLabel];
+            }
+            [kbRows addObject:makeInfoRow(@"checkmark.seal.fill", [NSColor systemGreenColor], validLabel)];
+        }
         [kbRows addObject:makeActionRow(@"doc.badge.arrow.up", @"Replace keybox.xml…", NO, YES, ^{
             [weakSelf.app.statusPopover performClose:nil];
             [weakSelf.app onImportKeybox:nil];
@@ -1868,11 +2014,232 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     [self setupNotificationCenter];
     [self setupStatusItem];
     [self registerFileProviderDomain];
+    [self startUniversalClipboardSync];
+    [self startFocusDndSync];
+    [self setupPowerAndNetworkObservers];
     [self startDaemon];
+}
+
+- (void)startFocusDndSync {
+    // Request macOS Focus Status read permission (Intents.framework, public API) once;
+    // zero UI options — automatically syncs Mac Focus <-> Android DND over CDM SecureChannel.
+    if (@available(macOS 12.0, *)) {
+        INFocusStatusCenter *center = [INFocusStatusCenter defaultCenter];
+        if (center.authorizationStatus == INFocusStatusAuthorizationStatusNotDetermined) {
+            [center requestAuthorizationWithCompletionHandler:^(INFocusStatusAuthorizationStatus status) {
+                (void)status;
+            }];
+        }
+        __weak typeof(self) weakSelf = self;
+        self.focusPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
+                                                              repeats:YES
+                                                                block:^(NSTimer * _Nonnull t) {
+            (void)t;
+            [weakSelf pollMacFocusStatus];
+        }];
+        self.focusPollTimer.tolerance = 0.5;
+    }
+    [self refreshDndShortcutsAvailability];
+}
+
+- (void)refreshDndShortcutsAvailability {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSTask *t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/shortcuts"];
+        t.arguments = @[@"list"];
+        NSPipe *out = [NSPipe pipe];
+        t.standardOutput = out;
+        t.standardError = [NSPipe pipe];
+        if (![t launchAndReturnError:nil]) return;
+        NSData *d = [out.fileHandleForReading readDataToEndOfFile];
+        [t waitUntilExit];
+        NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+        BOOL hasOn = NO, hasOff = NO;
+        for (NSString *line in [txt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([trimmed isEqualToString:@"Relay DND On"]) hasOn = YES;
+            if ([trimmed isEqualToString:@"Relay DND Off"]) hasOff = YES;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.dndShortcutsChecked = YES;
+            self.hasRelayDndOnShortcut = hasOn;
+            self.hasRelayDndOffShortcut = hasOff;
+        });
+    });
+}
+
+- (void)pollMacFocusStatus {
+    if (@available(macOS 12.0, *)) {
+        INFocusStatusCenter *center = [INFocusStatusCenter defaultCenter];
+        if (center.authorizationStatus != INFocusStatusAuthorizationStatusAuthorized) return;
+        NSNumber *focused = center.focusStatus.isFocused;
+        if (!focused) return;
+        if (self.lastKnownMacFocused == nil) {
+            self.lastKnownMacFocused = focused;
+            return;
+        }
+        if ([focused boolValue] == [self.lastKnownMacFocused boolValue]) return;
+        self.lastKnownMacFocused = focused;
+        if (CFAbsoluteTimeGetCurrent() < self.suppressMacFocusSyncUntil) return;
+        if (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired) {
+            [self sendDaemonCommand:@{@"cmd": @"send_dnd", @"active": focused}];
+        }
+    }
+}
+
+- (void)applyRemoteDndStateToMac:(BOOL)active {
+    self.suppressMacFocusSyncUntil = CFAbsoluteTimeGetCurrent() + 5.0;
+    self.lastKnownMacFocused = @(active);
+    // macOS locks direct donotdisturbd XPC behind private Apple entitlements;
+    // if the user has created "Relay DND On" / "Relay DND Off" Shortcuts, run them automatically.
+    NSString *shortcutName = active ? @"Relay DND On" : @"Relay DND Off";
+    BOOL available = active ? self.hasRelayDndOnShortcut : self.hasRelayDndOffShortcut;
+    if (!available) {
+        [self refreshDndShortcutsAvailability];
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSTask *t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/shortcuts"];
+        t.arguments = @[@"run", shortcutName];
+        t.standardOutput = [NSPipe pipe];
+        t.standardError = [NSPipe pipe];
+        if ([t launchAndReturnError:nil]) {
+            [t waitUntilExit];
+        }
+    });
+}
+
+- (void)setupPowerAndNetworkObservers {
+    NSNotificationCenter *ws = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [ws addObserver:self
+           selector:@selector(onSystemWillSleep:)
+               name:NSWorkspaceWillSleepNotification
+             object:nil];
+    [ws addObserver:self
+           selector:@selector(onSystemDidWake:)
+               name:NSWorkspaceDidWakeNotification
+             object:nil];
+
+    // Watch macOS Wi-Fi / network transitions (e.g. Hotspot <-> Wi-Fi or switching routers)
+    // so Relay immediately resets backoff and reconnects instead of waiting for keepalive timeout.
+    nw_path_monitor_t monitor = nw_path_monitor_create();
+    self.pathMonitor = monitor;
+    __weak typeof(self) weakSelf = self;
+    nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+        BOOL satisfied = (nw_path_get_status(path) == nw_path_status_satisfied);
+        BOOL usesWifi = nw_path_uses_interface_type(path, nw_interface_type_wifi);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RelayApp *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.isTerminating) return;
+            if (!strongSelf.hasSeenInitialNetworkPath) {
+                strongSelf.hasSeenInitialNetworkPath = YES;
+                strongSelf.lastPathSatisfied = satisfied;
+                strongSelf.lastPathUsesWifi = usesWifi;
+                return;
+            }
+            BOOL changed = (satisfied != strongSelf.lastPathSatisfied) || (usesWifi != strongSelf.lastPathUsesWifi);
+            strongSelf.lastPathSatisfied = satisfied;
+            strongSelf.lastPathUsesWifi = usesWifi;
+            if (!changed) return;
+            if (satisfied && usesWifi && !strongSelf.deviceLinkConnected) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (weakSelf && !weakSelf.isTerminating && !weakSelf.deviceLinkConnected) {
+                        [weakSelf sendDaemonCommand:@{@"cmd": @"reconnect"}];
+                    }
+                });
+            } else if (!satisfied && strongSelf.deviceLinkConnected) {
+                [strongSelf sendDaemonCommand:@{@"cmd": @"reconnect"}];
+            }
+        });
+    });
+    nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    nw_path_monitor_start(monitor);
+}
+
+- (void)onSystemWillSleep:(NSNotification *)note {
+    (void)note;
+    if (self.appcastActive || self.appcastWindow != nil) {
+        [self closeAppCastWindowAndStopDaemon:YES];
+    }
+}
+
+- (void)onSystemDidWake:(NSNotification *)note {
+    (void)note;
+    // Clear stale green connected state immediately on wake, then trigger a clean reconnect
+    // once Wi-Fi & CoreBluetooth finish waking up.
+    self.bleNearby = NO;
+    self.deviceLinkConnected = NO;
+    self.appcastAvailable = NO;
+    self.appcastWaitTimedOut = NO;
+    [self.appcastWaitTimer invalidate];
+    self.appcastWaitTimer = nil;
+    [self updateStatusIcon];
+    [self refreshPopoverUI];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf && !weakSelf.isTerminating) {
+            [weakSelf sendDaemonCommand:@{@"cmd": @"reconnect"}];
+        }
+    });
+}
+
+- (void)startUniversalClipboardSync {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    self.lastPasteboardChangeCount = pb.changeCount;
+    self.lastSyncedClipboardText = [pb stringForType:NSPasteboardTypeString] ?: @"";
+    __weak typeof(self) weakSelf = self;
+    self.clipboardPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.40
+                                                              repeats:YES
+                                                                block:^(NSTimer * _Nonnull t) {
+        (void)t;
+        [weakSelf pollLocalClipboard];
+    }];
+    self.clipboardPollTimer.tolerance = 0.15;
+}
+
+- (void)pollLocalClipboard {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSInteger cc = pb.changeCount;
+    if (cc == self.lastPasteboardChangeCount) return;
+    self.lastPasteboardChangeCount = cc;
+
+    // Respect password managers & transient clipboard markers
+    NSArray<NSPasteboardType> *types = pb.types ?: @[];
+    for (NSPasteboardType t in types) {
+        if ([t isEqualToString:@"org.nspasteboard.ConcealedType"] ||
+            [t isEqualToString:@"org.nspasteboard.TransientType"] ||
+            [t isEqualToString:@"org.nspasteboard.AutoGeneratedType"] ||
+            [t isEqualToString:@"com.agilebits.onepassword"]) {
+            return;
+        }
+    }
+
+    NSString *txt = [pb stringForType:NSPasteboardTypeString];
+    if (txt.length == 0 || txt.length > 262144) return;
+    if ([txt isEqualToString:self.lastSyncedClipboardText]) return;
+    self.lastSyncedClipboardText = txt;
+
+    if (self.deviceLinkConnected && self.keyboxLoaded) {
+        [self sendDaemonCommand:@{@"cmd": @"send_clipboard", @"text": txt}];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    self.isTerminating = YES;
+    if (self.pathMonitor) {
+        nw_path_monitor_cancel(self.pathMonitor);
+        self.pathMonitor = nil;
+    }
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [self.appcastWaitTimer invalidate];
+    self.appcastWaitTimer = nil;
+    [self.focusPollTimer invalidate];
+    self.focusPollTimer = nil;
+    [self.clipboardPollTimer invalidate];
+    self.clipboardPollTimer = nil;
     [self.floatingPill hideAnimated:NO];
     if (self.fallbackMounted) {
         [self unmountFallbackVolumeSync];
@@ -3226,6 +3593,14 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     [self sendDaemonCommand:@{@"cmd": @"reconnect"}];
 }
 
+- (void)onSelectDevice:(nullable NSString *)deviceName {
+    if (deviceName.length > 0) {
+        [self sendDaemonCommand:@{@"cmd": @"select_device", @"device_name": deviceName}];
+    } else {
+        [self sendDaemonCommand:@{@"cmd": @"select_device", @"device_name": [NSNull null]}];
+    }
+}
+
 - (void)onOpenFinderFiles:(id)sender {
     (void)sender;
     if (self.fileProviderActive) {
@@ -3356,6 +3731,25 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         });
     };
 
+    task.terminationHandler = ^(NSTask *t) {
+        (void)t;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RelayApp *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.isTerminating) return;
+            NSLog(@"Relay daemon exited unexpectedly; restarting in 2s...");
+            strongSelf.bleNearby = NO;
+            strongSelf.deviceLinkConnected = NO;
+            strongSelf.appcastAvailable = NO;
+            [strongSelf updateStatusIcon];
+            [strongSelf refreshPopoverUI];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (weakSelf && !weakSelf.isTerminating) {
+                    [weakSelf startDaemon];
+                }
+            });
+        });
+    };
+
     NSError *err = nil;
     if (![task launchAndReturnError:&err]) {
         NSLog(@"Relay failed to launch daemon %@: %@", daemonPath, err);
@@ -3416,9 +3810,41 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             self.lastSyncUnix = [ev[@"last_sync_unix"] isKindOfClass:[NSNumber class]] ? ev[@"last_sync_unix"] : nil;
             self.keyboxLoaded = [ev[@"keybox_loaded"] boolValue];
             self.keyboxSummary = [ev[@"keybox_summary"] isKindOfClass:[NSString class]] ? ev[@"keybox_summary"] : nil;
+            self.keyboxExpired = [ev[@"keybox_expired"] boolValue];
+            self.keyboxExpiresAt = [ev[@"keybox_expires_at"] isKindOfClass:[NSString class]] ? ev[@"keybox_expires_at"] : nil;
             self.attestationSent = [ev[@"attestation_sent"] boolValue];
             self.appcastAvailable = [ev[@"appcast_available"] boolValue];
             self.appcastActive = [ev[@"appcast_active"] boolValue];
+            self.availableDevices = [ev[@"available_devices"] isKindOfClass:[NSArray class]] ? ev[@"available_devices"] : @[];
+            self.preferredDevice = [ev[@"preferred_device"] isKindOfClass:[NSString class]] ? ev[@"preferred_device"] : nil;
+
+            // Bound the "Loading apps…" spinner so it never spins forever if AppCast isn't offered.
+            if (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired && !self.appcastAvailable && self.phoneApps.count == 0) {
+                if (!self.appcastWaitTimer && !self.appcastWaitTimedOut) {
+                    __weak typeof(self) weakSelf = self;
+                    self.appcastWaitTimer = [NSTimer scheduledTimerWithTimeInterval:10.0 repeats:NO block:^(NSTimer * _Nonnull t) {
+                        (void)t;
+                        RelayApp *s = weakSelf;
+                        if (!s) return;
+                        s.appcastWaitTimer = nil;
+                        if (s.deviceLinkConnected && !s.appcastAvailable && s.phoneApps.count == 0) {
+                            s.appcastWaitTimedOut = YES;
+                            [s refreshPopoverUI];
+                        }
+                    }];
+                }
+            } else {
+                [self.appcastWaitTimer invalidate];
+                self.appcastWaitTimer = nil;
+                if (self.appcastAvailable || !self.deviceLinkConnected || self.keyboxExpired) {
+                    self.appcastWaitTimedOut = NO;
+                }
+            }
+
+            if (wasConnected && !self.deviceLinkConnected && self.appcastWindow != nil) {
+                [self closeAppCastWindowAndStopDaemon:NO];
+            }
+
             [self updateStatusIcon];
             [self updateAppCastHeaderTitle];
             [self refreshPopoverUI];
@@ -3489,13 +3915,18 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                 self.appcastConnectingIcon.image = [self iconForPackage:pkg label:self.appcastAppLabel size:48.0];
                 [self updateAppCastHeaderTitle];
             }
-        } else if ([etype isEqualToString:@"appcast_clipboard"]) {
+        } else if ([etype isEqualToString:@"appcast_clipboard"] || [etype isEqualToString:@"clipboard_received"]) {
             NSString *txt = [ev[@"text"] isKindOfClass:[NSString class]] ? ev[@"text"] : nil;
-            if (txt.length > 0) {
+            if (txt.length > 0 && ![txt isEqualToString:self.lastSyncedClipboardText]) {
+                self.lastSyncedClipboardText = txt;
                 NSPasteboard *pb = [NSPasteboard generalPasteboard];
                 [pb clearContents];
                 [pb setString:txt forType:NSPasteboardTypeString];
+                self.lastPasteboardChangeCount = pb.changeCount;
             }
+        } else if ([etype isEqualToString:@"dnd_received"]) {
+            BOOL active = [ev[@"active"] boolValue];
+            [self applyRemoteDndStateToMac:active];
         } else if ([etype isEqualToString:@"action_result"]) {
             BOOL ok = [ev[@"ok"] boolValue];
             NSString *action = [ev[@"action"] isKindOfClass:[NSString class]] ? ev[@"action"] : @"";

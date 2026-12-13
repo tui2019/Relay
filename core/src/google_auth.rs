@@ -52,6 +52,8 @@ pub struct NearbyDeviceSummary {
     pub status: i32,
     pub form_factor: i32,
     pub os_type: i32,
+    #[serde(default)]
+    pub last_active_timestamp: i64,
 }
 
 /// Result of a full cloud Nearby Presence sync.
@@ -61,6 +63,7 @@ pub struct SyncedPresenceData {
     pub primary_phone_name: Option<String>,
     pub devices: Vec<NearbyDeviceSummary>,
     pub shared_credentials: Vec<SharedCredential>,
+    pub server_credential_count: usize,
     pub synced_at_unix_secs: u64,
 }
 
@@ -522,20 +525,35 @@ pub async fn sync_nearby_presence(
                 status: d.status,
                 form_factor: ff,
                 os_type: os,
+                last_active_timestamp: d.last_active_timestamp,
             }
         })
         .collect();
 
-    // Pick the primary opted-in Android phone display name (form_factor == 0 or 1, status >= 2, not self)
-    let primary_phone_name = devices
+    // Pick the most recently active opted-in Android phone (NearbyPresenceService form_factor:
+    // 4 = PHONE [verified live on Pixel 9 Pro], 1 = legacy PHONE, 0 = UNKNOWN; NEVER fall back
+    // to TABLET=5, COMPUTER=2, TV=8, or WATCH=10).
+    let mut candidates: Vec<&NearbyDeviceSummary> = devices
         .iter()
-        .find(|d| d.dusi != dusi && d.status >= 2 && (d.form_factor == 0 || d.form_factor == 1) && !d.display_name.is_empty())
-        .or_else(|| {
-            devices
-                .iter()
-                .find(|d| d.dusi != dusi && d.status >= 2 && !d.display_name.is_empty())
+        .filter(|d| {
+            d.dusi != dusi
+                && d.status >= 2
+                && !d.display_name.is_empty()
+                && (d.form_factor == 4 || d.form_factor == 1 || d.form_factor == 0)
         })
-        .map(|d| d.display_name.clone());
+        .collect();
+    candidates.sort_by(|a, b| {
+        let rank = |ff: i32| -> u8 {
+            match ff {
+                4 | 1 => 0, // PHONE
+                _ => 1,     // UNKNOWN
+            }
+        };
+        rank(a.form_factor)
+            .cmp(&rank(b.form_factor))
+            .then_with(|| b.last_active_timestamp.cmp(&a.last_active_timestamp))
+    });
+    let primary_phone_name = candidates.first().map(|d| d.display_name.clone());
 
     // 4. ListSharedCredentials
     let creds_resp: ListSharedCredentialsResponse = grpc_unary(
@@ -552,8 +570,11 @@ pub async fn sync_nearby_presence(
         .unwrap_or_else(|| "Android Phone".to_string());
 
     let mut shared_credentials = Vec::new();
+    let total_server_creds = creds_resp.credentials.len();
+    let mut skipped_creds = 0usize;
     for c in creds_resp.credentials {
         if c.key_seed.len() != 32 || c.metadata_encryption_key_tag_v0.len() != 32 {
+            skipped_creds += 1;
             continue;
         }
         shared_credentials.push(SharedCredential {
@@ -563,8 +584,18 @@ pub async fn sync_nearby_presence(
             authenticity_key_b64: b64.encode(&c.key_seed),
             metadata_encryption_key_b64: None,
             metadata_encryption_key_tag_v0_b64: Some(b64.encode(&c.metadata_encryption_key_tag_v0)),
+            encrypted_metadata_bytes_v0_b64: if c.encrypted_metadata_bytes_v0.is_empty() {
+                None
+            } else {
+                Some(b64.encode(&c.encrypted_metadata_bytes_v0))
+            },
             ldt_key_b64: None,
         });
+    }
+    if skipped_creds > 0 {
+        eprintln!(
+            "ListSharedCredentials: server returned {total_server_creds}, skipped {skipped_creds} non-v0 credentials"
+        );
     }
 
     let now_secs = unix_now_secs();
@@ -575,6 +606,7 @@ pub async fn sync_nearby_presence(
         primary_phone_name,
         devices,
         shared_credentials,
+        server_credential_count: total_server_creds,
         synced_at_unix_secs: now_secs,
     })
 }

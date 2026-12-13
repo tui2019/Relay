@@ -9,6 +9,7 @@ app/*.entitlements
 # Local secrets & credentials (never commit!)
 *credentials*.json
 *account*.json
+*keybox*.xml
 *.pem
 *.key
 

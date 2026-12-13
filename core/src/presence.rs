@@ -8,6 +8,8 @@
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -56,6 +58,9 @@ pub struct SharedCredential {
     /// Optional base64-encoded 32-byte `metadata_encryption_key_tag_v0` (GMS SharedCredential v3 HMAC tag).
     #[serde(default)]
     pub metadata_encryption_key_tag_v0_b64: Option<String>,
+    /// Optional base64-encoded AES-256-GCM encrypted `DeviceIdentityMetaData` (field 5 of SharedCredential).
+    #[serde(default)]
+    pub encrypted_metadata_bytes_v0_b64: Option<String>,
     /// Optional base64-encoded 64-byte raw LDT key (if pre-derived instead of HKDF).
     #[serde(default)]
     pub ldt_key_b64: Option<String>,
@@ -69,6 +74,7 @@ pub struct DerivedPresenceKey {
     pub authenticity_key: [u8; 32],
     pub metadata_encryption_key: Option<[u8; 14]>,
     pub metadata_encryption_key_tag_v0: Option<[u8; 32]>,
+    pub encrypted_metadata_bytes_v0: Option<Vec<u8>>,
     pub ldt_key: [u8; 64],
     pub hmac_key: [u8; 32],
 }
@@ -148,12 +154,19 @@ impl SharedCredential {
 
         let hmac_key = derive_hmac_key_from_authenticity_key(&authenticity_key);
 
+        let encrypted_metadata_bytes_v0 = self
+            .encrypted_metadata_bytes_v0_b64
+            .as_deref()
+            .and_then(|s| b64.decode(s.trim()).ok())
+            .filter(|v| !v.is_empty());
+
         Ok(DerivedPresenceKey {
             device_name: self.device_name.clone(),
             device_id: self.device_id.clone(),
             authenticity_key,
             metadata_encryption_key,
             metadata_encryption_key_tag_v0,
+            encrypted_metadata_bytes_v0,
             ldt_key,
             hmac_key,
         })
@@ -390,12 +403,84 @@ pub enum DataElement {
     Unknown { de_type: u8, payload: Vec<u8> },
 }
 
+/// `nearby.internal.DeviceIdentityMetaData` (`internal/proto/metadata.proto`).
+#[derive(Clone, PartialEq, Message)]
+pub struct DeviceIdentityMetadataProto {
+    /// 0=UNKNOWN, 1=PHONE, 2=TABLET, 3=DISPLAY, 4=LAPTOP, 5=TV, 6=WATCH, 7=CHROMEOS
+    #[prost(int32, tag = "1")]
+    pub device_type: i32,
+    #[prost(string, tag = "2")]
+    pub device_name: String,
+    /// Legacy `Metadata` fallback put `device_name` at tag 3 (while `DeviceIdentityMetaData` puts BT MAC bytes at tag 3).
+    #[prost(bytes = "vec", tag = "3")]
+    pub field3_raw: Vec<u8>,
+    #[prost(string, tag = "6")]
+    pub device_model_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptedDeviceMetadata {
+    /// Nearby Presence `DeviceType`: 1 = PHONE, 2 = TABLET, 4 = LAPTOP, etc.
+    pub device_type: i32,
+    pub device_name: String,
+}
+
+/// Decrypt `SharedCredential.encrypted_metadata_bytes_v0` per GMSCore `dsvx.e` / `dsva.java:220`:
+/// - `aes_key = HKDF-SHA256(salt=[0u8; 32], ikm=mek_14, info=b"", len=32)`
+/// - `nonce = HKDF-SHA256(salt=[0u8; 32], ikm=key_seed_32, info=b"", len=12)`
+/// - `AES-256-GCM.decrypt(aes_key, nonce, encrypted_metadata_bytes_v0)`
+pub fn decrypt_v0_metadata(
+    encrypted_metadata: &[u8],
+    mek_14: &[u8],
+    key_seed_32: &[u8; 32],
+) -> Option<DecryptedDeviceMetadata> {
+    if encrypted_metadata.len() < 16 || mek_14.is_empty() {
+        return None;
+    }
+    let zero_salt = [0u8; 32];
+    let mut aes_key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(&zero_salt), mek_14)
+        .expand(&[], &mut aes_key)
+        .ok()?;
+    let mut nonce_bytes = [0u8; 12];
+    Hkdf::<Sha256>::new(Some(&zero_salt), key_seed_32)
+        .expand(&[], &mut nonce_bytes)
+        .ok()?;
+    let cipher = Aes256Gcm::new_from_slice(&aes_key).ok()?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), encrypted_metadata)
+        .ok()?;
+    let meta = DeviceIdentityMetadataProto::decode(plain.as_slice()).ok()?;
+    let name = if !meta.device_name.trim().is_empty() && !meta.device_name.contains('@') {
+        meta.device_name.trim().to_string()
+    } else if !meta.field3_raw.is_empty() {
+        // Legacy `Metadata` proto has `account_name` at tag 2 and `device_name` at tag 3
+        match std::str::from_utf8(&meta.field3_raw) {
+            Ok(s) if !s.trim().is_empty() && s.chars().all(|c| !c.is_control()) => {
+                s.trim().to_string()
+            }
+            _ => meta.device_model_name.trim().to_string(),
+        }
+    } else {
+        meta.device_model_name.trim().to_string()
+    };
+    if name.is_empty() && meta.device_type == 0 {
+        return None;
+    }
+    Some(DecryptedDeviceMetadata {
+        device_type: meta.device_type,
+        device_name: name,
+    })
+}
+
 /// Parsed & decrypted Nearby Presence advertisement from a remote Android phone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecryptedPresenceAdv {
     pub version: u8,
     pub device_name: String,
     pub device_id: String,
+    /// Decrypted Nearby Presence `DeviceType` (`1=PHONE, 2=TABLET, 0=UNKNOWN`).
+    pub device_type: i32,
     pub salt: [u8; 2],
     pub identity_type: u8,
     pub data_elements: Vec<DataElement>,
@@ -542,10 +627,24 @@ pub fn decrypt_presence_advertisement(
                         }
                     }
                 }
+                let (resolved_name, resolved_type) = cred
+                    .encrypted_metadata_bytes_v0
+                    .as_deref()
+                    .and_then(|enc| decrypt_v0_metadata(enc, &pt[..14], &cred.authenticity_key))
+                    .map(|m| {
+                        let name = if m.device_name.is_empty() {
+                            cred.device_name.clone()
+                        } else {
+                            m.device_name
+                        };
+                        (name, m.device_type)
+                    })
+                    .unwrap_or_else(|| (cred.device_name.clone(), 0));
                 return Ok(DecryptedPresenceAdv {
                     version,
-                    device_name: cred.device_name.clone(),
+                    device_name: resolved_name,
                     device_id: cred.device_id.clone(),
+                    device_type: resolved_type,
                     salt,
                     identity_type,
                     data_elements: inner_des,
@@ -613,6 +712,7 @@ mod tests {
             authenticity_key_b64: b64.encode([0x24u8; 32]),
             metadata_encryption_key_b64: Some(b64.encode([0x5Au8; 14])),
             metadata_encryption_key_tag_v0_b64: None,
+            encrypted_metadata_bytes_v0_b64: None,
             ldt_key_b64: None,
         };
         let derived = cred.derive_keys().unwrap();
@@ -664,6 +764,7 @@ mod tests {
             authenticity_key_b64: b64.encode(key_seed),
             metadata_encryption_key_b64: None,
             metadata_encryption_key_tag_v0_b64: Some(b64.encode(tag_v0)),
+            encrypted_metadata_bytes_v0_b64: None,
             ldt_key_b64: None,
         };
         let derived = cred.derive_keys().unwrap();
@@ -687,5 +788,75 @@ mod tests {
         assert!(parsed
             .data_elements
             .contains(&DataElement::ActionBits(vec![0x48, 0x00, 0x80])));
+    }
+
+    #[test]
+    fn v0_encrypted_metadata_decrypts_device_name_and_type() {
+        use aes_gcm::{
+            aead::{Aead, KeyInit},
+            Aes256Gcm, Nonce,
+        };
+        use hkdf::Hkdf;
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let key_seed = [0x42u8; 32];
+        let mek = [0x77u8; 14];
+        let hmac_key = derive_hmac_key_from_authenticity_key(&key_seed);
+        let ldt_key = derive_ldt_key_from_authenticity_key(&key_seed);
+
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&hmac_key).unwrap();
+        mac.update(&mek);
+        let tag_v0 = mac.finalize().into_bytes();
+
+        // Encrypt a DeviceIdentityMetadataProto { device_type=1 (PHONE), device_name="Pixel 9 Pro" }
+        // using GMSCore dsvx.e (AES-256-GCM with HKDF-SHA256(zero_salt, mek) key and HKDF-SHA256(zero_salt, key_seed) nonce)
+        let meta = DeviceIdentityMetadataProto {
+            device_type: 1,
+            device_name: "Pixel 9 Pro".into(),
+            field3_raw: Vec::new(),
+            device_model_name: String::new(),
+        };
+        let meta_pt = meta.encode_to_vec();
+        let zero_salt = [0u8; 32];
+        let mut aes_key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&zero_salt), &mek)
+            .expand(&[], &mut aes_key)
+            .unwrap();
+        let mut iv = [0u8; 12];
+        Hkdf::<Sha256>::new(Some(&zero_salt), &key_seed)
+            .expand(&[], &mut iv)
+            .unwrap();
+        let meta_ct = Aes256Gcm::new_from_slice(&aes_key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&iv), meta_pt.as_slice())
+            .unwrap();
+
+        let cred = SharedCredential {
+            // Deliberately wrong fallback name — decrypted per-credential metadata must win!
+            device_name: "SM-P613".into(),
+            device_id: "cred-pixel-9-pro".into(),
+            secret_id_b64: String::new(),
+            authenticity_key_b64: b64.encode(key_seed),
+            metadata_encryption_key_b64: None,
+            metadata_encryption_key_tag_v0_b64: Some(b64.encode(tag_v0)),
+            encrypted_metadata_bytes_v0_b64: Some(b64.encode(&meta_ct)),
+            ldt_key_b64: None,
+        };
+        let derived = cred.derive_keys().unwrap();
+
+        let salt = [0x11, 0x22];
+        let mut pt = Vec::new();
+        pt.extend_from_slice(&mek);
+        pt.extend_from_slice(&[0x26, 0x48, 0x00]);
+        let tweak = derive_ldt_tweak(&hmac_key, salt);
+        let ct = ldt_xts_aes256_encrypt(&ldt_key, &tweak, &pt).unwrap();
+
+        let mut raw = vec![0x04, salt[0], salt[1]];
+        raw.extend_from_slice(&ct);
+
+        let parsed = decrypt_presence_advertisement(&raw, &[derived]).unwrap();
+        assert_eq!(parsed.device_name, "Pixel 9 Pro");
+        assert_eq!(parsed.device_type, 1);
     }
 }

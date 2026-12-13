@@ -15,8 +15,12 @@ use relay_core::appcast::{
     SETUP_FEATURE_APP_CAST,
 };
 use relay_core::attestation::Keybox;
+use relay_core::cdm::{CdmEvent, CdmSecureChannel};
 use relay_core::devicelink::{
-    DeviceLinkChunkReassembler, DeviceLinkEvent, DeviceLinkSession, SERVICE_APP_CAST,
+    CanFormCompanionTransportResponse, CompanionTransportBoolMsg, CompanionTransportCapabilities,
+    CompanionTransportDataChunk, DeviceLinkChunkReassembler, DeviceLinkEvent, DeviceLinkSession,
+    CAN_FORM_RESULT_SUPPORTED, CAPABILITY_APP_CAST, CAPABILITY_CLIPBOARD_SYNC, CAPABILITY_DND_SYNC,
+    CAPABILITY_TASK_HANDOFF, SERVICE_APP_CAST, SERVICE_COMPANION_TRANSPORT,
     SERVICE_MULTIDEVICE_SYNC_SETUP, SERVICE_NOTIFICATION_SYNC, SERVICE_QUICK_ACCESS,
 };
 use relay_core::openscreen::{run_openscreen_receiver, AppCastVideoFrame};
@@ -144,6 +148,28 @@ enum DaemonCommand {
     AppcastClipboard {
         text: String,
     },
+    SendClipboard {
+        text: String,
+    },
+    SendDnd {
+        active: bool,
+    },
+    SelectDevice {
+        device_name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RelayConfig {
+    #[serde(default)]
+    preferred_device: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct AvailableDeviceInfo {
+    name: String,
+    /// "phone" or "tablet"
+    form_factor: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,9 +194,13 @@ struct StatusSnapshot {
     last_sync_unix: Option<u64>,
     keybox_loaded: bool,
     keybox_summary: Option<String>,
+    keybox_expired: bool,
+    keybox_expires_at: Option<String>,
     attestation_sent: bool,
     appcast_available: bool,
     appcast_active: bool,
+    available_devices: Vec<AvailableDeviceInfo>,
+    preferred_device: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,6 +242,12 @@ enum DaemonEvent {
     },
     AppcastClipboard {
         text: String,
+    },
+    ClipboardReceived {
+        text: String,
+    },
+    DndReceived {
+        active: bool,
     },
     ActionResult {
         action: String,
@@ -287,9 +323,13 @@ struct SharedState {
     last_sync_unix: Option<u64>,
     keybox_loaded: bool,
     keybox_summary: Option<String>,
+    keybox_expired: bool,
+    keybox_expires_at: Option<String>,
     attestation_sent: bool,
     appcast_available: bool,
     appcast_active: bool,
+    available_devices: Vec<AvailableDeviceInfo>,
+    preferred_device: Option<String>,
     peer_lan_addr: Option<std::net::SocketAddr>,
 }
 
@@ -320,9 +360,13 @@ impl SharedState {
             last_sync_unix: self.last_sync_unix,
             keybox_loaded: self.keybox_loaded,
             keybox_summary: self.keybox_summary.clone(),
+            keybox_expired: self.keybox_expired,
+            keybox_expires_at: self.keybox_expires_at.clone(),
             attestation_sent: self.attestation_sent,
             appcast_available: self.appcast_available,
             appcast_active: self.appcast_active,
+            available_devices: self.available_devices.clone(),
+            preferred_device: self.preferred_device.clone(),
         });
     }
 }
@@ -383,7 +427,18 @@ fn format_keybox_summary(kb: &Keybox) -> String {
     } else {
         "Custom Root"
     };
-    format!("{} ({} certs, {})", s.algorithm, s.cert_count, root_tag)
+    let mut parts = vec![format!("{} ({} certs, {})", s.algorithm, s.cert_count, root_tag)];
+    if !s.key_matches_cert0 {
+        parts.push("Key Mismatch".to_string());
+    }
+    if let Some(ref dt) = s.not_after_date {
+        if kb.is_expired() {
+            parts.push(format!("Expired {dt}"));
+        } else {
+            parts.push(format!("Valid until {dt}"));
+        }
+    }
+    parts.join(" · ")
 }
 
 enum NotifAction {
@@ -942,6 +997,7 @@ struct FoundPeer {
     peripheral_id: String,
     device_name: String,
     device_id: String,
+    device_type: i32,
     key_seed: [u8; 32],
     rssi: i32,
     instant_hotspot_available: bool,
@@ -951,6 +1007,7 @@ async fn scan_for_phone(
     mac_bridge: &str,
     keys: &[DerivedPresenceKey],
     timeout_secs: u64,
+    preferred_device: Option<&str>,
 ) -> Option<FoundPeer> {
     let mut child = Command::new(mac_bridge)
         .arg("scan")
@@ -963,6 +1020,7 @@ async fn scan_for_phone(
     let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut found = None;
+    let mut fallback_non_phone: Option<FoundPeer> = None;
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(600), lines.next_line()).await {
             Ok(Ok(Some(line))) => {
@@ -988,15 +1046,38 @@ async fn scan_for_phone(
                         if let Ok(raw) = hex::decode(hx) {
                             if let Ok(m) = decrypt_presence_advertisement(&raw, keys) {
                                 if let Some(dk) = keys.iter().find(|k| k.device_id == m.device_id) {
-                                    found = Some(FoundPeer {
+                                    let candidate = FoundPeer {
                                         peripheral_id: pid,
                                         device_name: m.device_name,
                                         device_id: m.device_id,
+                                        device_type: m.device_type,
                                         key_seed: dk.authenticity_key,
                                         rssi,
                                         instant_hotspot_available: m.instant_hotspot_available,
-                                    });
-                                    break;
+                                    };
+                                    // If user explicitly chose a target device in Settings, only connect to that device.
+                                    if let Some(target) = preferred_device {
+                                        if candidate.device_name == target {
+                                            found = Some(candidate);
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    // Automatic mode: Nearby Presence DeviceType 1 = PHONE, 2 = TABLET, 0 = legacy/unknown.
+                                    // Always return immediately for a phone (or legacy unknown); defer tablets/other
+                                    // devices as fallback until the scan window completes so a nearby phone wins.
+                                    if candidate.device_type == 1 || candidate.device_type == 0 {
+                                        found = Some(candidate);
+                                        break;
+                                    } else {
+                                        if fallback_non_phone.is_none() {
+                                            log_msg(format!(
+                                                "BLE saw non-phone device '{}' (device_type={}); continuing scan to prefer phone",
+                                                candidate.device_name, candidate.device_type
+                                            ));
+                                        }
+                                        fallback_non_phone = Some(candidate);
+                                    }
                                 }
                             }
                         }
@@ -1008,7 +1089,7 @@ async fn scan_for_phone(
         }
     }
     let _ = child.kill().await;
-    found
+    found.or(fallback_non_phone)
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,6 +1395,8 @@ async fn run_devicelink_session(
     qa_rx: &mut mpsc::Receiver<QuickAccessRpc>,
     notif_rx: &mut mpsc::Receiver<NotifAction>,
     appcast_rpc_rx: &mut mpsc::Receiver<AppCastRpc>,
+    cdm_clip_rx: &mut mpsc::Receiver<String>,
+    cdm_dnd_rx: &mut mpsc::Receiver<bool>,
     cancel_rx: &mut mpsc::Receiver<()>,
     did_connect_tcp: &mut bool,
 ) -> Result<(), String> {
@@ -1591,6 +1674,11 @@ async fn run_devicelink_session(
     let mut payload_bufs: HashMap<i64, Vec<u8>> = HashMap::new();
     let mut notif_req_id: Option<i64> = None;
     let mut auto_apps_req_id: Option<i64> = None;
+    let mut cdm_started = false;
+    let mut cdm_can_form_req_id: Option<i64> = None;
+    let mut cdm_caps_req_id: Option<i64> = None;
+    let mut cdm_data_req_id: Option<i64> = None;
+    let mut cdm_channel: Option<CdmSecureChannel> = None;
     let mut qa_pending: HashMap<i64, PendingQaRpc> = HashMap::new();
     let mut appcast_pending: HashMap<i64, PendingAppCastRpc> = HashMap::new();
     let mut keepalive_tick = tokio::time::interval_at(
@@ -1599,6 +1687,7 @@ async fn run_devicelink_session(
     );
     let mut ka_seq: u32 = 1;
     let mut last_rx_at = tokio::time::Instant::now();
+    let mut last_rx_wall = std::time::SystemTime::now();
 
     let result: Result<(), String> = loop {
         tokio::select! {
@@ -1606,14 +1695,18 @@ async fn run_devicelink_session(
                 break Ok(());
             }
             _ = keepalive_tick.tick() => {
-                // Detect silently dropped / half-open Wi-Fi LAN TCP connections (e.g. after Android Doze)
-                if last_rx_at.elapsed() > Duration::from_secs(38) {
+                // Detect silently dropped / half-open Wi-Fi LAN TCP connections (including after
+                // macOS sleep where monotonic `Instant` pauses while wall-clock advances).
+                let wall_elapsed = last_rx_wall.elapsed().unwrap_or_default();
+                if last_rx_at.elapsed() > Duration::from_secs(38) || wall_elapsed > Duration::from_secs(42) {
                     break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
-                if let Err(e) = write_framed_half(&mut tcp_write, &ka_enc).await {
-                    break Err(format!("TCP keepalive failed: {e}"));
+                match tokio::time::timeout(Duration::from_secs(5), write_framed_half(&mut tcp_write, &ka_enc)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => break Err(format!("TCP keepalive failed: {e}")),
+                    Err(_) => break Err("TCP keepalive write timed out".into()),
                 }
             }
             Some(qa_cmd) = qa_rx.recv() => {
@@ -1825,6 +1918,69 @@ async fn run_devicelink_session(
                     }
                 }
             }
+            Some(clip_text) = cdm_clip_rx.recv() => {
+                if let (Some(ch), Some(data_rid)) = (&mut cdm_channel, cdm_data_req_id) {
+                    if ch.is_secured() {
+                        match ch.send_clipboard_text(device_id, device_name, &clip_text) {
+                            Ok(()) => {
+                                for raw_chunk in ch.take_outbound() {
+                                    let msg = CompanionTransportDataChunk {
+                                        data: Some(raw_chunk),
+                                    };
+                                    let dpkt = DeviceLinkSession::build_stream_data(
+                                        data_rid,
+                                        SERVICE_COMPANION_TRANSPORT,
+                                        msg.encode_to_vec(),
+                                    );
+                                    for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
+                                        if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                log_msg(format!(
+                                    "Sent Universal Clipboard ({} chars) to phone",
+                                    clip_text.len()
+                                ));
+                            }
+                            Err(e) => {
+                                log_msg(format!("Failed sending Universal Clipboard: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(dnd_active) = cdm_dnd_rx.recv() => {
+                if let (Some(ch), Some(data_rid)) = (&mut cdm_channel, cdm_data_req_id) {
+                    if ch.is_secured() {
+                        match ch.send_dnd_state(dnd_active) {
+                            Ok(()) => {
+                                for raw_chunk in ch.take_outbound() {
+                                    let msg = CompanionTransportDataChunk {
+                                        data: Some(raw_chunk),
+                                    };
+                                    let dpkt = DeviceLinkSession::build_stream_data(
+                                        data_rid,
+                                        SERVICE_COMPANION_TRANSPORT,
+                                        msg.encode_to_vec(),
+                                    );
+                                    for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
+                                        if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                log_msg(format!(
+                                    "Sent Do Not Disturb state (active={dnd_active}) to phone"
+                                ));
+                            }
+                            Err(e) => {
+                                log_msg(format!("Failed sending Do Not Disturb state: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
             Some(act) = notif_rx.recv() => {
                 let inner = match act {
                     NotifAction::Dismiss { key } => build_dismiss(&key),
@@ -1846,6 +2002,7 @@ async fn run_devicelink_session(
                 let enc = match maybe_frame {
                     Some(Ok(b)) => {
                         last_rx_at = tokio::time::Instant::now();
+                        last_rx_wall = std::time::SystemTime::now();
                         b
                     }
                     Some(Err(e)) => break Err(e),
@@ -1923,6 +2080,17 @@ async fn run_devicelink_session(
                                     if let Some(challenge) = meta.attestation_challenge.filter(|c| !c.is_empty()) {
                                         let kb_opt = keybox_slot.read().await.clone();
                                         if let Some(kb) = kb_opt {
+                                            if kb.is_expired() {
+                                                let dt = kb.summary().not_after_date.as_deref().unwrap_or("unknown date");
+                                                log_msg(format!(
+                                                    "Attestation keybox expired on {dt} — skipping DeviceLink attestation (replace keybox.xml in Settings)"
+                                                ));
+                                                let mut st = state.lock().await;
+                                                st.keybox_expired = true;
+                                                st.keybox_summary = Some(format_keybox_summary(&kb));
+                                                st.attestation_sent = false;
+                                                st.emit_status();
+                                            } else {
                                             match kb.mint_attestation_chain(&challenge) {
                                                 Ok(chain) => {
                                                     let n = chain.len();
@@ -1942,6 +2110,7 @@ async fn run_devicelink_session(
                                                             challenge.len()
                                                         ));
                                                         let mut st = state.lock().await;
+                                                        st.keybox_expired = false;
                                                         st.attestation_sent = true;
                                                         st.emit_status();
                                                     }
@@ -1949,6 +2118,7 @@ async fn run_devicelink_session(
                                                 Err(e) => {
                                                     log_msg(format!("Keybox attestation minting failed: {e}"));
                                                 }
+                                            }
                                             }
                                         } else {
                                             log_msg("Phone sent attestation challenge, but no keybox.xml is loaded (import one to unlock AppCastService)");
@@ -1993,6 +2163,52 @@ async fn run_devicelink_session(
                                         }
                                         log_msg("Subscribed to live Notification Sync");
                                     }
+                                    if svcs.iter().any(|s| s == SERVICE_COMPANION_TRANSPORT) && !cdm_started {
+                                        if keybox_slot.read().await.is_some() {
+                                            cdm_started = true;
+                                            let req = CompanionTransportBoolMsg { value: Some(false) };
+                                            let (rid, pkt) = dl_session.build_unary_request(
+                                                SERVICE_COMPANION_TRANSPORT,
+                                                "CanFormCompanionTransportWithDevice",
+                                                req.encode_to_vec(),
+                                            );
+                                            cdm_can_form_req_id = Some(rid);
+                                            for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                                                let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                            }
+                                            log_msg("Probing CompanionTransportService.CanFormCompanionTransportWithDevice...");
+                                        }
+                                    }
+                                }
+                                DeviceLinkEvent::IncomingUnaryCall {
+                                    request_id,
+                                    service,
+                                    method,
+                                    payload,
+                                } => {
+                                    if service == SERVICE_COMPANION_TRANSPORT
+                                        && method == "CanFormCompanionTransportWithDevice"
+                                    {
+                                        let remote_dbg = CompanionTransportBoolMsg::decode(payload.as_slice())
+                                            .ok()
+                                            .and_then(|m| m.value)
+                                            .unwrap_or(false);
+                                        let res_code = if !remote_dbg {
+                                            CAN_FORM_RESULT_SUPPORTED
+                                        } else {
+                                            2
+                                        };
+                                        let resp = CanFormCompanionTransportResponse {
+                                            result: Some(res_code),
+                                        };
+                                        let pkt = DeviceLinkSession::build_unary_response(
+                                            request_id,
+                                            resp.encode_to_vec(),
+                                        );
+                                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                        }
+                                    }
                                 }
                                 DeviceLinkEvent::Cancelled { request_id, reason } => {
                                     log_msg(format!("DeviceLink RPC {request_id} cancelled: {reason}"));
@@ -2033,7 +2249,164 @@ async fn run_devicelink_session(
                                     }
                                 }
                                 DeviceLinkEvent::ResponsePayload { request_id, data, is_stream_end } => {
-                                    if Some(request_id) == auto_apps_req_id && !data.is_empty() {
+                                    if Some(request_id) == cdm_can_form_req_id {
+                                        cdm_can_form_req_id = None;
+                                        let res = CanFormCompanionTransportResponse::decode(data.as_slice())
+                                            .ok()
+                                            .and_then(|r| r.result)
+                                            .unwrap_or(0);
+                                        log_msg(format!(
+                                            "CompanionTransportService.CanFormCompanionTransportWithDevice -> result={res}"
+                                        ));
+                                        if res == CAN_FORM_RESULT_SUPPORTED {
+                                            if let Some(kb) = keybox_slot.read().await.clone() {
+                                                if kb.is_expired() {
+                                                    let dt = kb.summary().not_after_date.as_deref().unwrap_or("unknown date");
+                                                    log_msg(format!(
+                                                        "Attestation keybox expired on {dt} — skipping CDM SecureChannel until replaced"
+                                                    ));
+                                                } else {
+                                                // 1. ExchangeCapabilities bidi stream (enables CLIPBOARD_SYNC=8, DND_SYNC=4, etc.)
+                                                let (caps_rid, caps_start) = dl_session.build_stream_start(
+                                                    SERVICE_COMPANION_TRANSPORT,
+                                                    "ExchangeCapabilities",
+                                                );
+                                                cdm_caps_req_id = Some(caps_rid);
+                                                for enc in send_dl(&mut d2d, &mut next_payload_id, caps_start) {
+                                                    let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                }
+                                                let caps_msg = CompanionTransportCapabilities {
+                                                    capabilities: vec![
+                                                        CAPABILITY_DND_SYNC,
+                                                        CAPABILITY_CLIPBOARD_SYNC,
+                                                        CAPABILITY_TASK_HANDOFF,
+                                                        CAPABILITY_APP_CAST,
+                                                    ],
+                                                };
+                                                let caps_data = DeviceLinkSession::build_stream_data(
+                                                    caps_rid,
+                                                    SERVICE_COMPANION_TRANSPORT,
+                                                    caps_msg.encode_to_vec(),
+                                                );
+                                                for enc in send_dl(&mut d2d, &mut next_payload_id, caps_data) {
+                                                    let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                }
+
+                                                // 2. StartDataTransfer bidi stream -> CDM SecureChannel
+                                                let (data_rid, data_start) = dl_session.build_stream_start(
+                                                    SERVICE_COMPANION_TRANSPORT,
+                                                    "StartDataTransfer",
+                                                );
+                                                cdm_data_req_id = Some(data_rid);
+                                                for enc in send_dl(&mut d2d, &mut next_payload_id, data_start) {
+                                                    let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                }
+                                                let ch = CdmSecureChannel::start_responder(kb);
+                                                cdm_channel = Some(ch);
+                                                log_msg("Started CompanionTransportService ExchangeCapabilities + StartDataTransfer (CDM SecureChannel responder)");
+                                                }
+                                            }
+                                        }
+                                    } else if Some(request_id) == cdm_caps_req_id {
+                                        if !data.is_empty() {
+                                            if let Ok(caps) = CompanionTransportCapabilities::decode(data.as_slice()) {
+                                                log_msg(format!(
+                                                    "CompanionTransportService remote capabilities: {:?}",
+                                                    caps.capabilities
+                                                ));
+                                            }
+                                        }
+                                        if is_stream_end {
+                                            cdm_caps_req_id = None;
+                                        }
+                                    } else if Some(request_id) == cdm_data_req_id {
+                                        if !data.is_empty() {
+                                            match CompanionTransportDataChunk::decode(data.as_slice()) {
+                                                Ok(chunk) => {
+                                                    let bytes = chunk.data.unwrap_or_default();
+                                                    if !bytes.is_empty() {
+                                                        if let Some(ch) = cdm_channel.as_mut() {
+                                                            match ch.feed_bytes(&bytes) {
+                                                                Ok(events) => {
+                                                                    for raw_out in ch.take_outbound() {
+                                                                        let msg = CompanionTransportDataChunk {
+                                                                            data: Some(raw_out),
+                                                                        };
+                                                                        let dpkt = DeviceLinkSession::build_stream_data(
+                                                                            request_id,
+                                                                            SERVICE_COMPANION_TRANSPORT,
+                                                                            msg.encode_to_vec(),
+                                                                        );
+                                                                        for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
+                                                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                                        }
+                                                                    }
+                                                                    for cev in events {
+                                                                        match cev {
+                                                                            CdmEvent::Trace(t) => {
+                                                                                log_msg(format!("CDM trace: {t}"));
+                                                                            }
+                                                                            CdmEvent::Secured { role } => {
+                                                                            log_msg(format!(
+                                                                                "CDM SecureChannel established (role={role:?}, mutual keybox attestation passed!)"
+                                                                            ));
+                                                                        }
+                                                                        CdmEvent::RemoteMetadata(raw) => {
+                                                                            let preview = String::from_utf8_lossy(&raw[..raw.len().min(256)]);
+                                                                            log_msg(format!(
+                                                                                "CDM DataSyncProcessor remote metadata ({} bytes): {:?}",
+                                                                                raw.len(),
+                                                                                preview
+                                                                            ));
+                                                                        }
+                                                                        CdmEvent::ClipboardReceived {
+                                                                            text,
+                                                                            html_text: _,
+                                                                            uri,
+                                                                            is_sensitive,
+                                                                            timestamp_ms,
+                                                                        } => {
+                                                                            if let Some(txt) = text.or(uri).filter(|s| !s.is_empty()) {
+                                                                                log_msg(format!(
+                                                                                    "Received Universal Clipboard from phone ({} chars, sensitive={is_sensitive}, ts={timestamp_ms})",
+                                                                                    txt.len()
+                                                                                ));
+                                                                                emit_json(&DaemonEvent::ClipboardReceived { text: txt });
+                                                                            }
+                                                                        }
+                                                                        CdmEvent::DndStateReceived { active } => {
+                                                                            log_msg(format!(
+                                                                                "Received Do Not Disturb state from phone: active={active}"
+                                                                            ));
+                                                                            emit_json(&DaemonEvent::DndReceived { active });
+                                                                        }
+                                                                        CdmEvent::OnewayMessage { .. } => {}
+                                                                        CdmEvent::ResponseReceived { .. } => {}
+                                                                    }
+                                                                }
+                                                            }
+                                                                Err(e) => {
+                                                                    log_msg(format!("CDM SecureChannel error: {e}"));
+                                                                    cdm_channel = None;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    log_msg(format!(
+                                                        "CDM StartDataTransfer decode err ({}B): {e}",
+                                                        data.len()
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        if is_stream_end {
+                                            log_msg("CompanionTransportService.StartDataTransfer stream ended by peer");
+                                            cdm_data_req_id = None;
+                                            cdm_channel = None;
+                                        }
+                                    } else if Some(request_id) == auto_apps_req_id && !data.is_empty() {
                                         if let Ok(resp) = GetAppListResponse::decode(data.as_slice()) {
                                             let mut apps = resp.apps;
                                             apps.sort_by(|a, b| {
@@ -2394,6 +2767,11 @@ async fn perform_cloud_sync_and_reload(
     write_secret_file(synced_creds_path, &creds_json)?;
 
     // Hot-reload derived presence keys & local identity in memory!
+    let with_enc_meta = synced
+        .shared_credentials
+        .iter()
+        .filter(|c| c.encrypted_metadata_bytes_v0_b64.is_some())
+        .count();
     let new_derived: Vec<DerivedPresenceKey> = synced
         .shared_credentials
         .iter()
@@ -2412,13 +2790,54 @@ async fn perform_cloud_sync_and_reload(
         let mut guard = acct_slot.lock().await;
         *guard = Some(acct.clone());
     }
+    let primary_name_log = synced
+        .primary_phone_name
+        .as_deref()
+        .unwrap_or("<none>")
+        .to_string();
+    let devices_summary: Vec<String> = synced
+        .devices
+        .iter()
+        .map(|d| {
+            format!(
+                "'{}'(ff={},os={},st={},ts={})",
+                d.display_name, d.form_factor, d.os_type, d.status, d.last_active_timestamp
+            )
+        })
+        .collect();
+    let mut cloud_devices: Vec<AvailableDeviceInfo> = Vec::new();
+    for d in &synced.devices {
+        if d.dusi == synced.dusi || d.status < 2 || d.display_name.trim().is_empty() {
+            continue;
+        }
+        let ff = match d.form_factor {
+            4 | 1 | 0 => "phone",
+            5 => "tablet",
+            _ => continue,
+        };
+        if !cloud_devices.iter().any(|x| x.name == d.display_name) {
+            cloud_devices.push(AvailableDeviceInfo {
+                name: d.display_name.clone(),
+                form_factor: ff.to_string(),
+            });
+        }
+    }
     {
         let mut st = state.lock().await;
         st.signed_in = true;
         st.account_email = Some(acct.email.clone());
         st.credential_count = count;
         st.last_sync_unix = Some(synced.synced_at_unix_secs);
-        if let Some(phone_name) = synced.primary_phone_name {
+        for dev in cloud_devices {
+            if !st.available_devices.iter().any(|x| x.name == dev.name) {
+                st.available_devices.push(dev);
+            }
+        }
+        if let Some(ref pref) = st.preferred_device.clone() {
+            if !st.ble_nearby {
+                st.device_name = pref.clone();
+            }
+        } else if let Some(phone_name) = synced.primary_phone_name {
             if st.device_name.is_empty() || st.device_name == "Android Phone" || !st.ble_nearby {
                 st.device_name = phone_name;
             }
@@ -2427,8 +2846,13 @@ async fn perform_cloud_sync_and_reload(
     }
 
     log_msg(format!(
-        "Google cloud sync ok for {}: {} credentials loaded (registered as laptop in Cross-Device Services)",
-        acct.email, count
+        "Google cloud sync ok for {}: {}/{} credentials ({} with v0 encrypted metadata), primary='{}', devices=[{}]",
+        acct.email,
+        count,
+        synced.server_credential_count,
+        with_enc_meta,
+        primary_name_log,
+        devices_summary.join(", ")
     ));
     Ok((acct.email, count))
 }
@@ -2464,6 +2888,12 @@ async fn main() {
     let account_path = data_dir.join("account.json");
     let synced_creds_path = data_dir.join("credentials.json");
     let stored_keybox_path = data_dir.join("keybox.xml");
+    let config_path = data_dir.join("config.json");
+
+    let initial_config: RelayConfig = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
 
     let initial_keybox: Option<Arc<Keybox>> = cli_keybox_path
         .as_ref()
@@ -2504,6 +2934,16 @@ async fn main() {
             }
         });
     let initial_kb_summary = initial_keybox.as_ref().map(|kb| format_keybox_summary(kb));
+    let initial_kb_expired = initial_keybox.as_ref().map(|kb| kb.is_expired()).unwrap_or(false);
+    let initial_kb_expires_at = initial_keybox
+        .as_ref()
+        .and_then(|kb| kb.summary().not_after_date.clone());
+    if initial_kb_expired {
+        log_msg(format!(
+            "WARNING: Loaded attestation keybox is EXPIRED (expired {}). Replace keybox.xml in Settings.",
+            initial_kb_expires_at.as_deref().unwrap_or("unknown date")
+        ));
+    }
     let keybox_slot = Arc::new(RwLock::new(initial_keybox));
 
     let initial_account: Option<GoogleAccountSession> = fs::read_to_string(&account_path)
@@ -2545,7 +2985,10 @@ async fn main() {
     let account_slot = Arc::new(Mutex::new(initial_account.clone()));
 
     let state = Arc::new(Mutex::new(SharedState {
-        device_name: "Android Phone".into(),
+        device_name: initial_config
+            .preferred_device
+            .clone()
+            .unwrap_or_else(|| "Android Phone".into()),
         webdav_url: format!("http://127.0.0.1:{webdav_port}/"),
         signed_in: initial_account.is_some(),
         account_email: initial_account.as_ref().map(|a| a.email.clone()),
@@ -2553,6 +2996,9 @@ async fn main() {
         last_sync_unix: initial_account.as_ref().and_then(|a| a.last_sync_unix_secs),
         keybox_loaded: initial_kb_summary.is_some(),
         keybox_summary: initial_kb_summary,
+        keybox_expired: initial_kb_expired,
+        keybox_expires_at: initial_kb_expires_at,
+        preferred_device: initial_config.preferred_device,
         ..Default::default()
     }));
     state.lock().await.emit_status();
@@ -2573,6 +3019,8 @@ async fn main() {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
     let (notif_tx, mut notif_rx) = mpsc::channel::<NotifAction>(32);
     let (appcast_rpc_tx, mut appcast_rpc_rx) = mpsc::channel::<AppCastRpc>(16);
+    let (cdm_clip_tx, mut cdm_clip_rx) = mpsc::channel::<String>(16);
+    let (cdm_dnd_tx, mut cdm_dnd_rx) = mpsc::channel::<bool>(16);
     let (cancel_dl_tx, mut cancel_dl_rx) = mpsc::channel::<()>(4);
     let active_appcast: Arc<Mutex<Option<ActiveAppCast>>> = Arc::new(Mutex::new(None));
 
@@ -2663,9 +3111,12 @@ async fn main() {
         let account_path = account_path.clone();
         let synced_creds_path = synced_creds_path.clone();
         let stored_keybox_path = stored_keybox_path.clone();
+        let config_path = config_path.clone();
         let keybox_slot = keybox_slot.clone();
         let notif_tx = notif_tx.clone();
         let appcast_rpc_tx = appcast_rpc_tx.clone();
+        let cdm_clip_tx = cdm_clip_tx.clone();
+        let cdm_dnd_tx = cdm_dnd_tx.clone();
         let active_appcast = active_appcast.clone();
         let cancel_dl_tx = cancel_dl_tx.clone();
         let just_joined_hotspot = just_joined_hotspot.clone();
@@ -2766,6 +3217,7 @@ async fn main() {
                         }
                         let _ = fs::remove_file(&account_path);
                         let _ = fs::remove_file(&synced_creds_path);
+                        let _ = fs::remove_file(&config_path);
                         {
                             let mut dk = keys_lock.write().await;
                             dk.clear();
@@ -2776,6 +3228,8 @@ async fn main() {
                             st.account_email = None;
                             st.credential_count = 0;
                             st.last_sync_unix = None;
+                            st.available_devices.clear();
+                            st.preferred_device = None;
                             st.ble_nearby = false;
                             st.devicelink_connected = false;
                             st.rssi = None;
@@ -2830,21 +3284,48 @@ async fn main() {
                         match res {
                             Ok(kb) => {
                                 let summary = format_keybox_summary(&kb);
+                                let expired = kb.is_expired();
+                                let expires_at = kb.summary().not_after_date.clone();
+                                let key_ok = kb.summary().key_matches_cert0;
                                 *keybox_slot.write().await = Some(Arc::new(kb));
                                 {
                                     let mut st = state.lock().await;
                                     st.keybox_loaded = true;
                                     st.keybox_summary = Some(summary.clone());
+                                    st.keybox_expired = expired;
+                                    st.keybox_expires_at = expires_at.clone();
+                                    if expired {
+                                        st.attestation_sent = false;
+                                    }
                                     st.emit_status();
                                 }
-                                log_msg(format!(
-                                    "Imported attestation keybox ({summary}); reconnecting DeviceLink..."
-                                ));
+                                if expired {
+                                    log_msg(format!(
+                                        "Imported attestation keybox is EXPIRED ({summary})"
+                                    ));
+                                } else if !key_ok {
+                                    log_msg(format!(
+                                        "Imported attestation keybox private key does not match cert0 ({summary})"
+                                    ));
+                                } else {
+                                    log_msg(format!(
+                                        "Imported attestation keybox ({summary}); reconnecting DeviceLink..."
+                                    ));
+                                }
                                 let _ = cancel_dl_tx.try_send(());
                                 emit_json(&DaemonEvent::ActionResult {
                                     action: "import_keybox".into(),
-                                    ok: true,
-                                    message: format!("Keybox loaded: {summary}"),
+                                    ok: !expired && key_ok,
+                                    message: if expired {
+                                        format!(
+                                            "Keybox expired on {}",
+                                            expires_at.as_deref().unwrap_or("unknown date")
+                                        )
+                                    } else if !key_ok {
+                                        "Keybox private key does not match certificate".into()
+                                    } else {
+                                        format!("Keybox loaded: {summary}")
+                                    },
                                 });
                             }
                             Err(e) => {
@@ -2867,6 +3348,8 @@ async fn main() {
                             let mut st = state.lock().await;
                             st.keybox_loaded = false;
                             st.keybox_summary = None;
+                            st.keybox_expired = false;
+                            st.keybox_expires_at = None;
                             st.attestation_sent = false;
                             st.appcast_available = false;
                             st.appcast_active = false;
@@ -3426,6 +3909,49 @@ async fn main() {
                             let _ = tx.send_clipboard(&text).await;
                         }
                     }
+                    DaemonCommand::SendClipboard { text } => {
+                        if !text.is_empty() && text.len() <= 256 * 1024 {
+                            let _ = cdm_clip_tx.try_send(text);
+                        }
+                    }
+                    DaemonCommand::SendDnd { active } => {
+                        let _ = cdm_dnd_tx.try_send(active);
+                    }
+                    DaemonCommand::SelectDevice { device_name } => {
+                        let cleaned = device_name
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let cfg = RelayConfig {
+                            preferred_device: cleaned.clone(),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                            let _ = write_secret_file(&config_path, &bytes);
+                        }
+                        {
+                            let mut st = state.lock().await;
+                            st.preferred_device = cleaned.clone();
+                            st.peripheral_id = None;
+                            st.peer_key_seed = None;
+                            st.ble_nearby = false;
+                            st.devicelink_connected = false;
+                            if let Some(ref name) = cleaned {
+                                st.device_name = name.clone();
+                            } else {
+                                st.device_name = st
+                                    .available_devices
+                                    .iter()
+                                    .find(|d| d.form_factor == "phone")
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| "Android Phone".into());
+                            }
+                            st.emit_status();
+                        }
+                        log_msg(format!(
+                            "Target device selection updated to: {}",
+                            cleaned.as_deref().unwrap_or("Automatic (Prefer Phone)")
+                        ));
+                        let _ = cancel_dl_tx.try_send(());
+                    }
                     DaemonCommand::ConnectPhoneWifi => {
                         let (ssid_opt, pass_opt) = {
                             let mut st = state.lock().await;
@@ -3509,8 +4035,9 @@ async fn main() {
                                         log_msg(format!(
                                             "Cached BLE tether failed ({first_err}); rescanning..."
                                         ));
+                                        let pref = state.lock().await.preferred_device.clone();
                                         if let Some(peer) =
-                                            scan_for_phone(&mac_bridge, &keys, 5).await
+                                            scan_for_phone(&mac_bridge, &keys, 5, pref.as_deref()).await
                                         {
                                             {
                                                 let mut st = state.lock().await;
@@ -3538,7 +4065,10 @@ async fn main() {
                                         }
                                     }
                                 }
-                            } else if let Some(peer) = scan_for_phone(&mac_bridge, &keys, 5).await {
+                            } else if let Some(peer) = {
+                                let pref = state.lock().await.preferred_device.clone();
+                                scan_for_phone(&mac_bridge, &keys, 5, pref.as_deref()).await
+                            } {
                                 {
                                     let mut st = state.lock().await;
                                     st.peripheral_id = Some(peer.peripheral_id.clone());
@@ -3687,24 +4217,50 @@ async fn main() {
         }
         let (device_id, device_name) = local_identity.read().await.clone();
 
+        let preferred_device = state.lock().await.preferred_device.clone();
+        let mut scan_cancelled = false;
         let peer_opt = {
             let _guard = ble_lock.lock().await;
-            scan_for_phone(&mac_bridge, &keys, 10).await
+            tokio::select! {
+                p = scan_for_phone(&mac_bridge, &keys, 8, preferred_device.as_deref()) => p,
+                _ = cancel_dl_rx.recv() => {
+                    scan_cancelled = true;
+                    dl_fail_streak = 0;
+                    None
+                }
+            }
         };
+        if scan_cancelled {
+            continue;
+        }
 
         let Some(peer) = peer_opt else {
             {
                 let mut st = state.lock().await;
                 st.ble_nearby = false;
                 st.devicelink_connected = false;
+                st.peripheral_id = None;
                 st.emit_status();
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), cancel_dl_rx.recv()).await;
             continue;
         };
 
+        log_msg(format!(
+            "BLE discovered '{}' (device_type={}, rssi={}, hotspot={})",
+            peer.device_name, peer.device_type, peer.rssi, peer.instant_hotspot_available
+        ));
         {
             let mut st = state.lock().await;
+            let ff = if peer.device_type == 2 { "tablet" } else { "phone" };
+            if !peer.device_name.is_empty()
+                && !st.available_devices.iter().any(|d| d.name == peer.device_name)
+            {
+                st.available_devices.push(AvailableDeviceInfo {
+                    name: peer.device_name.clone(),
+                    form_factor: ff.to_string(),
+                });
+            }
             st.peripheral_id = Some(peer.peripheral_id.clone());
             st.device_name = peer.device_name.clone();
             st.peer_device_id = peer.device_id.clone();
@@ -3803,6 +4359,8 @@ async fn main() {
             &mut qa_rx,
             &mut notif_rx,
             &mut appcast_rpc_rx,
+            &mut cdm_clip_rx,
+            &mut cdm_dnd_rx,
             &mut cancel_dl_rx,
             &mut did_connect_tcp,
         )
@@ -3810,6 +4368,9 @@ async fn main() {
 
         if did_connect_tcp {
             dl_fail_streak = 0;
+        } else {
+            // Clear cached BLE peripheral_id so rotated Android RPA addresses are re-discovered cleanly
+            state.lock().await.peripheral_id = None;
         }
         let wait_secs: u64 = match dl_res {
             Ok(()) => {
