@@ -553,6 +553,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 @property (nonatomic, assign) BOOL ctrlHeld;
 @property (nonatomic, assign) BOOL altHeld;
 @property (nonatomic, assign) BOOL capsLockState;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *pressedKeycodes;
 - (void)releaseHeldModifiers;
 @end
 
@@ -575,6 +576,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
         _requestedHeight = 1920;
         _streamWidth = 864;
         _streamHeight = 1920;
+        _pressedKeycodes = [NSMutableSet set];
     }
     return self;
 }
@@ -682,10 +684,18 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 
 - (void)releaseHeldModifiers {
     if (!self.commandSink) {
+        [self.pressedKeycodes removeAllObjects];
         self.shiftHeld = NO;
         self.ctrlHeld = NO;
         self.altHeld = NO;
         return;
+    }
+    if (self.pressedKeycodes.count > 0) {
+        NSArray<NSNumber *> *keys = [self.pressedKeycodes allObjects];
+        [self.pressedKeycodes removeAllObjects];
+        for (NSNumber *kc in keys) {
+            self.commandSink(@{@"cmd": @"appcast_key", @"keycode": kc, @"action": @(1)});
+        }
     }
     if (self.shiftHeld) {
         self.shiftHeld = NO;
@@ -765,6 +775,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 
 - (void)keyDown:(NSEvent *)event {
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
+        if (event.isARepeat) return;
         NSString *ch = event.charactersIgnoringModifiers.lowercaseString;
         if ([ch isEqualToString:@"b"]) {
             if (self.onToggleControlsShortcut) self.onToggleControlsShortcut();
@@ -781,23 +792,29 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
         return;
     }
     if (!self.commandSink) return;
+    if (event.isARepeat) return; // Android VirtualKeyboard handles key repeat while held down
     if (event.keyCode == 53) { // Escape -> Android Back
         self.commandSink(@{@"cmd": @"appcast_back"});
         return;
     }
     int32_t kc = macKeyToAndroidKeycode(event);
     if (kc > 0) {
+        [self.pressedKeycodes addObject:@(kc)];
         self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(kc), @"action": @(0)});
     }
 }
 
 - (void)keyUp:(NSEvent *)event {
-    if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) return;
     if (!self.commandSink || event.keyCode == 53) return;
     int32_t kc = macKeyToAndroidKeycode(event);
-    if (kc > 0) {
+    if (kc <= 0) return;
+    if ([self.pressedKeycodes containsObject:@(kc)]) {
+        [self.pressedKeycodes removeObject:@(kc)];
         self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(kc), @"action": @(1)});
+        return;
     }
+    if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) return;
+    self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(kc), @"action": @(1)});
 }
 
 @end
@@ -999,6 +1016,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) RelayPopoverController *popoverVC;
 @property (nonatomic, strong) NSTask *daemonTask;
 @property (nonatomic, strong) NSFileHandle *daemonStdin;
+@property (nonatomic, strong) dispatch_queue_t daemonWriteQueue;
 @property (nonatomic, strong) NSMutableData *stdoutBuffer;
 
 // Native Google Sign-In WKWebView window (non-persistent store, native macOS Safari UA)
@@ -2434,6 +2452,7 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
     if (self) {
         _deviceName = @"Android Phone";
         _webdavUrl = @"http://127.0.0.1:48921/";
+        _daemonWriteQueue = dispatch_queue_create("com.relay.daemon-write", DISPATCH_QUEUE_SERIAL);
         _stdoutBuffer = [NSMutableData data];
         _seenNotificationKeys = [NSMutableSet set];
         _notifIdToKey = [NSMutableDictionary dictionary];
@@ -4499,14 +4518,15 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 }
 
 - (void)sendDaemonCommand:(NSDictionary *)cmd {
-    if (!self.daemonStdin) return;
+    NSFileHandle *stdinHandle = self.daemonStdin;
+    if (!stdinHandle) return;
     NSData *json = [NSJSONSerialization dataWithJSONObject:cmd options:0 error:nil];
     if (!json) return;
     NSMutableData *line = [json mutableCopy];
     [line appendBytes:"\n" length:1];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(self.daemonWriteQueue, ^{
         @try {
-            [self.daemonStdin writeData:line];
+            [stdinHandle writeData:line];
         } @catch (NSException *ex) {
             NSLog(@"Relay writeData error: %@", ex);
         }
