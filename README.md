@@ -45,7 +45,7 @@ Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, 
 | **Notification Sync** | ✅ | ❌ | 17+ | Native macOS banners with Android app/sender icons, inline **Reply**, **Dismiss**, and click-to-stream in AppCast. |
 | **Finder File Access** | ✅ | ❌ | 17+ | Read/write native macOS `FileProvider` in Finder's **Locations** sidebar (`/sdcard`). |
 | **Do Not Disturb Sync** | ✅ | ❌ | 17+ | Bidirectional macOS Focus ↔ Android DND. Requires attestation keybox + macOS Shortcuts. |
-| **Universal Clipboard** | ✅ | ❌ | 17+ | Bidirectional text sync (plus in-stream AppCast clipboard). Requires attestation keybox & phone rollout. |
+| **Universal Clipboard** | ✅ | ❌ | 17+ | Bidirectional text sync (plus in-stream AppCast clipboard). Requires attestation keybox. |
 | **Instant Hotspot** | — | ✅ | 11+ | One-click start & remote stop over BLE anywhere. |
 | **Instant Wi-Fi Share** | — | ✅ | 11+ | One-click join when phone is on a shareable WPA2/WPA3 network. |
 | **Live Battery %** | —\* | ✅ | 11+ | Shown in menu bar while phone advertises BLE `SharedConnectivity` (cellular or personal Wi-Fi). |

@@ -917,11 +917,11 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         RelayHoverButton *clipBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(52, 4, 28, 28)];
         clipBtn.cornerRadius = 14.0;
         clipBtn.hoverBackground = [NSColor.labelColor colorWithAlphaComponent:0.15];
-        NSImage *clipImg = [NSImage imageWithSystemSymbolName:@"doc.on.clipboard.fill" accessibilityDescription:@"Send Clipboard"];
+        NSImage *clipImg = [NSImage imageWithSystemSymbolName:@"doc.on.clipboard.fill" accessibilityDescription:@"Paste"];
         clipImg = [clipImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightSemibold]];
         clipBtn.image = clipImg;
         clipBtn.contentTintColor = [NSColor labelColor];
-        clipBtn.toolTip = @"Send Clipboard (⌘V)";
+        clipBtn.toolTip = @"Paste (⌘V)";
         clipBtn.onClick = ^{
             if (weakSelf.onClipboard) weakSelf.onClipboard();
         };
@@ -2799,6 +2799,9 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
     if (self.deviceLinkConnected && self.keyboxLoaded) {
         [self sendDaemonCommand:@{@"cmd": @"send_clipboard", @"text": txt}];
     }
+    if (self.appcastWindow != nil) {
+        [self sendDaemonCommand:@{@"cmd": @"appcast_clipboard", @"text": txt}];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -3969,6 +3972,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     if (notification.object == self.appcastWindow) {
         self.appcastWindowActive = YES;
+        [self pollLocalClipboard];
         [self updateFloatingPillVisibility];
     }
 }
@@ -4413,22 +4417,12 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 
 - (void)onAppcastSendClipboard:(id)sender {
     (void)sender;
-    NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-    if (clip.length > 0) {
-        [self sendDaemonCommand:@{@"cmd": @"appcast_clipboard", @"text": clip}];
-        // Wait briefly for Android's ClipboardManager.setPrimaryClip to commit, then
-        // send Ctrl+V (KEYCODE_CTRL_LEFT=113 + KEYCODE_V=50) so it pastes into the focused field!
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            RelayApp *s = weakSelf;
-            if (!s || !s.appcastWindow) return;
-            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(0)}];
-            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(50),  @"action": @(0)}];
-            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(50),  @"action": @(1)}];
-            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(1)}];
-        });
-        [self showStreamToast:@"Pasted"];
-    }
+    if (!self.appcastWindow) return;
+    // Only paste what is already on the synced clipboard (Ctrl+V: KEYCODE_CTRL_LEFT=113 + KEYCODE_V=50).
+    [self sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(0)}];
+    [self sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(50),  @"action": @(0)}];
+    [self sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(50),  @"action": @(1)}];
+    [self sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(1)}];
 }
 
 - (void)onQuit:(id)sender {
