@@ -3756,6 +3756,13 @@ async fn main() {
                             let state_for_ctrl = state.clone();
                             let active_for_ctrl = active_appcast.clone();
                             let control_rx_task = tokio::spawn(async move {
+                                // Matches Googlebook client `kku.java:62-68`:
+                                // Android sends an empty ActivityChanged once on startup before the
+                                // first activity appears, then sends an empty ActivityChanged again
+                                // when `VirtualDeviceManager.ActivityListener.onDisplayEmpty` fires
+                                // (e.g. pressing Back from the root activity). Closing the session
+                                // on empty-after-active prevents getting stuck on a black screen.
+                                let mut has_seen_activity = false;
                                 loop {
                                     match ctrl_conn.recv_event().await {
                                         Ok(Some(RemoteControlEvent::ActivityChanged {
@@ -3763,10 +3770,27 @@ async fn main() {
                                             class_name,
                                             ..
                                         })) => {
-                                            emit_json(&DaemonEvent::AppcastActivity {
-                                                package_name,
-                                                class_name,
-                                            });
+                                            if !package_name.is_empty() && !class_name.is_empty() {
+                                                has_seen_activity = true;
+                                                emit_json(&DaemonEvent::AppcastActivity {
+                                                    package_name,
+                                                    class_name,
+                                                });
+                                            } else if has_seen_activity {
+                                                log_msg("AppCast display became empty (app closed); ending session");
+                                                {
+                                                    let mut st = state_for_ctrl.lock().await;
+                                                    st.appcast_active = false;
+                                                    st.emit_status();
+                                                }
+                                                emit_json(&DaemonEvent::AppcastStopped {
+                                                    reason: "App closed on phone".into(),
+                                                });
+                                                if let Some(ac) = active_for_ctrl.lock().await.take() {
+                                                    ac.shutdown_from_control_rx().await;
+                                                }
+                                                break;
+                                            }
                                         }
                                         Ok(Some(RemoteControlEvent::ClipboardChanged { items })) => {
                                             if let Some(first) = items.into_iter().next() {

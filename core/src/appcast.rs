@@ -1136,5 +1136,22 @@ mod tests {
         assert_eq!(touch[fb_field_pos(&touch, root, 4).unwrap()], 1);
         assert!(fb_field_pos(&touch, root, 8).is_none()); // scroll_x == 0
         assert!(fb_field_pos(&touch, root, 10).is_none()); // scroll_y == 0
+
+        // Empty ActivityChanged (`onDisplayEmpty` -> kay.java sends inner table with no strings)
+        let mut fb = FbBuilder::new();
+        fb.start_table(3);
+        let inner = fb.end_table();
+        let empty_act = wrap_union_command(1, fb, inner);
+        match parse_remote_control_event(&empty_act) {
+            Some(RemoteControlEvent::ActivityChanged {
+                package_name,
+                class_name,
+                ..
+            }) => {
+                assert!(package_name.is_empty());
+                assert!(class_name.is_empty());
+            }
+            other => panic!("unexpected empty activity event: {other:?}"),
+        }
     }
 }
