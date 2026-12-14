@@ -457,7 +457,61 @@ static NSImage *badgedSmallGlyphImage(NSImage *glyph, NSString *pkg, CGFloat siz
 typedef void (^RelayCommandSink)(NSDictionary *cmd);
 
 static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
+    // Map physical macOS virtual keycodes directly to Android KEYCODE_* so Shift,
+    // Caps Lock, symbols, and Gboard hardware keyboard layouts (US / German / etc.)
+    // all translate natively on Android's VirtualKeyboard (`kan.java:168`).
     switch (ev.keyCode) {
+        // Letters (ANSI physical positions -> KEYCODE_A..Z = 29..54)
+        case 0:  return 29; // A
+        case 11: return 30; // B
+        case 8:  return 31; // C
+        case 2:  return 32; // D
+        case 14: return 33; // E
+        case 3:  return 34; // F
+        case 5:  return 35; // G
+        case 4:  return 36; // H
+        case 34: return 37; // I
+        case 38: return 38; // J
+        case 40: return 39; // K
+        case 37: return 40; // L
+        case 46: return 41; // M
+        case 45: return 42; // N
+        case 31: return 43; // O
+        case 35: return 44; // P
+        case 12: return 45; // Q
+        case 15: return 46; // R
+        case 1:  return 47; // S
+        case 17: return 48; // T
+        case 32: return 49; // U
+        case 9:  return 50; // V
+        case 13: return 51; // W
+        case 7:  return 52; // X
+        case 16: return 53; // Y
+        case 6:  return 54; // Z
+        // Digits (KEYCODE_0..9 = 7..16)
+        case 29: return 7;  // 0
+        case 18: return 8;  // 1
+        case 19: return 9;  // 2
+        case 20: return 10; // 3
+        case 21: return 11; // 4
+        case 23: return 12; // 5
+        case 22: return 13; // 6
+        case 26: return 14; // 7
+        case 28: return 15; // 8
+        case 25: return 16; // 9
+        // Punctuation (ANSI physical positions)
+        case 50: return 68; // Grave (` / ~)
+        case 27: return 69; // Minus (- / _)
+        case 24: return 70; // Equals (= / +)
+        case 33: return 71; // Left Bracket ([ / {)
+        case 30: return 72; // Right Bracket (] / })
+        case 42: return 73; // Backslash (\ / |)
+        case 41: return 74; // Semicolon (; / :)
+        case 39: return 75; // Apostrophe (' / ")
+        case 43: return 55; // Comma (, / <)
+        case 47: return 56; // Period (. / >)
+        case 44: return 76; // Slash (/ / ?)
+        // Editing & Navigation
         case 36: case 76: return 66;  // Return / Enter -> KEYCODE_ENTER
         case 51: return 67;           // Backspace -> KEYCODE_DEL
         case 117: return 112;         // Forward delete -> KEYCODE_FORWARD_DEL
@@ -468,27 +522,17 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
         case 125: return 20;          // Down -> KEYCODE_DPAD_DOWN
         case 123: return 21;          // Left -> KEYCODE_DPAD_LEFT
         case 124: return 22;          // Right -> KEYCODE_DPAD_RIGHT
+        case 115: return 122;         // Home -> KEYCODE_MOVE_HOME
+        case 119: return 123;         // End -> KEYCODE_MOVE_END
+        case 116: return 92;          // Page Up -> KEYCODE_PAGE_UP
+        case 121: return 93;          // Page Down -> KEYCODE_PAGE_DOWN
         default: break;
     }
     NSString *chars = ev.charactersIgnoringModifiers.lowercaseString;
     if (chars.length == 1) {
         unichar c = [chars characterAtIndex:0];
-        if (c >= 'a' && c <= 'z') return 29 + (int32_t)(c - 'a'); // KEYCODE_A..Z
-        if (c >= '0' && c <= '9') return 7 + (int32_t)(c - '0');  // KEYCODE_0..9
-        switch (c) {
-            case ',': return 55;
-            case '.': return 56;
-            case '-': return 69;
-            case '=': return 70;
-            case '[': return 71;
-            case ']': return 72;
-            case '\\': return 73;
-            case ';': return 74;
-            case '\'': return 75;
-            case '/': return 76;
-            case '@': return 77;
-            default: break;
-        }
+        if (c >= 'a' && c <= 'z') return 29 + (int32_t)(c - 'a');
+        if (c >= '0' && c <= '9') return 7 + (int32_t)(c - '0');
     }
     return 0;
 }
@@ -498,12 +542,18 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 @property (nonatomic, copy) RelayCommandSink commandSink;
 @property (nonatomic, copy) void (^onToggleControlsShortcut)(void);
 @property (nonatomic, copy) void (^onCloseShortcut)(void);
+@property (nonatomic, copy) void (^onPasteShortcut)(void);
 @property (nonatomic, copy) void (^onToastMessage)(NSString *msg);
 @property (nonatomic, assign) NSInteger requestedWidth;
 @property (nonatomic, assign) NSInteger requestedHeight;
 @property (nonatomic, assign) NSInteger streamWidth;
 @property (nonatomic, assign) NSInteger streamHeight;
 @property (nonatomic, assign) BOOL pointerDown;
+@property (nonatomic, assign) BOOL shiftHeld;
+@property (nonatomic, assign) BOOL ctrlHeld;
+@property (nonatomic, assign) BOOL altHeld;
+@property (nonatomic, assign) BOOL capsLockState;
+- (void)releaseHeldModifiers;
 @end
 
 @implementation RelayAppCastView
@@ -622,6 +672,62 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     });
 }
 
+- (void)sendCtrlComboKeycode:(int32_t)kc {
+    if (!self.commandSink) return;
+    self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(0)}); // CTRL_LEFT down
+    self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(kc),  @"action": @(0)}); // key down
+    self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(kc),  @"action": @(1)}); // key up
+    self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(1)}); // CTRL_LEFT up
+}
+
+- (void)releaseHeldModifiers {
+    if (!self.commandSink) {
+        self.shiftHeld = NO;
+        self.ctrlHeld = NO;
+        self.altHeld = NO;
+        return;
+    }
+    if (self.shiftHeld) {
+        self.shiftHeld = NO;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(59), @"action": @(1)});
+    }
+    if (self.ctrlHeld) {
+        self.ctrlHeld = NO;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(1)});
+    }
+    if (self.altHeld) {
+        self.altHeld = NO;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(57), @"action": @(1)});
+    }
+}
+
+- (void)flagsChanged:(NSEvent *)event {
+    if (!self.commandSink) return;
+    NSEventModifierFlags flags = event.modifierFlags;
+    BOOL shiftNow = (flags & NSEventModifierFlagShift) != 0;
+    BOOL ctrlNow  = (flags & NSEventModifierFlagControl) != 0;
+    BOOL altNow   = (flags & NSEventModifierFlagOption) != 0;
+    BOOL capsNow  = (flags & NSEventModifierFlagCapsLock) != 0;
+
+    if (shiftNow != self.shiftHeld) {
+        self.shiftHeld = shiftNow;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(59), @"action": @(shiftNow ? 0 : 1)});
+    }
+    if (ctrlNow != self.ctrlHeld) {
+        self.ctrlHeld = ctrlNow;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(ctrlNow ? 0 : 1)});
+    }
+    if (altNow != self.altHeld) {
+        self.altHeld = altNow;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(57), @"action": @(altNow ? 0 : 1)});
+    }
+    if (capsNow != self.capsLockState) {
+        self.capsLockState = capsNow;
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(115), @"action": @(0)});
+        self.commandSink(@{@"cmd": @"appcast_key", @"keycode": @(115), @"action": @(1)});
+    }
+}
+
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
         NSString *ch = event.charactersIgnoringModifiers.lowercaseString;
@@ -631,6 +737,26 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
         }
         if ([ch isEqualToString:@"w"]) {
             if (self.onCloseShortcut) self.onCloseShortcut();
+            return YES;
+        }
+        if ([ch isEqualToString:@"v"]) {
+            if (self.onPasteShortcut) self.onPasteShortcut();
+            return YES;
+        }
+        if ([ch isEqualToString:@"c"]) {
+            [self sendCtrlComboKeycode:31]; // KEYCODE_C
+            return YES;
+        }
+        if ([ch isEqualToString:@"x"]) {
+            [self sendCtrlComboKeycode:52]; // KEYCODE_X
+            return YES;
+        }
+        if ([ch isEqualToString:@"a"]) {
+            [self sendCtrlComboKeycode:29]; // KEYCODE_A
+            return YES;
+        }
+        if ([ch isEqualToString:@"z"]) {
+            [self sendCtrlComboKeycode:54]; // KEYCODE_Z
             return YES;
         }
     }
@@ -648,12 +774,8 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
             if (self.onCloseShortcut) self.onCloseShortcut();
             return;
         }
-        if ([ch isEqualToString:@"v"] && self.commandSink) {
-            NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-            if (clip.length > 0) {
-                self.commandSink(@{@"cmd": @"appcast_clipboard", @"text": clip});
-                if (self.onToastMessage) self.onToastMessage(@"Clipboard sent");
-            }
+        if ([ch isEqualToString:@"v"]) {
+            if (self.onPasteShortcut) self.onPasteShortcut();
             return;
         }
         return;
@@ -897,6 +1019,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) NSImageView *appcastConnectingIcon;
 @property (nonatomic, strong) NSProgressIndicator *appcastConnectingSpinner;
 @property (nonatomic, strong) NSTextField *appcastControlsHint;
+@property (nonatomic, strong) NSView *appcastToastContainer;
 @property (nonatomic, strong) NSTextField *appcastToastLabel;
 @property (nonatomic, strong) dispatch_block_t appcastToastCancelBlock;
 @property (nonatomic, strong) dispatch_block_t appcastResizeRevealBlock;
@@ -3410,6 +3533,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     videoView.onCloseShortcut = ^{
         [weakSelf closeAppCastWindowAndStopDaemon:YES];
     };
+    videoView.onPasteShortcut = ^{
+        [weakSelf onAppcastSendClipboard:nil];
+    };
     videoView.onToastMessage = ^(NSString *msg) {
         [weakSelf showStreamToast:msg];
     };
@@ -3434,19 +3560,24 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     [conn addSubview:spin];
     self.appcastConnectingSpinner = spin;
 
-    // Subtle toast pill inside video clip
+    // Subtle toast pill inside video clip (container + vertically centered label)
+    NSView *toastBox = [[NSView alloc] initWithFrame:NSMakeRect((winW - 140) * 0.5, 16, 140, 24)];
+    toastBox.wantsLayer = YES;
+    toastBox.layer.backgroundColor = [NSColor.blackColor colorWithAlphaComponent:0.76].CGColor;
+    toastBox.layer.cornerRadius = 12.0;
+    toastBox.layer.cornerCurve = kCACornerCurveContinuous;
+    toastBox.layer.masksToBounds = YES;
+    toastBox.alphaValue = 0.0;
+    toastBox.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMaxYMargin;
+
     NSTextField *toast = [NSTextField labelWithString:@""];
     toast.alignment = NSTextAlignmentCenter;
     toast.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     toast.textColor = [NSColor whiteColor];
-    toast.wantsLayer = YES;
-    toast.layer.backgroundColor = [NSColor.blackColor colorWithAlphaComponent:0.74].CGColor;
-    toast.layer.cornerRadius = 11.0;
-    toast.layer.masksToBounds = YES;
-    toast.alphaValue = 0.0;
-    toast.frame = NSMakeRect((winW - 140) * 0.5, 16, 140, 22);
-    toast.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMaxYMargin;
-    [clip addSubview:toast];
+    [toastBox addSubview:toast];
+
+    [clip addSubview:toastBox];
+    self.appcastToastContainer = toastBox;
     self.appcastToastLabel = toast;
 
     // Hover-revealed 36pt draggable header
@@ -3712,29 +3843,33 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 }
 
 - (void)showStreamToast:(NSString *)msg {
-    if (!self.appcastWindow || !self.appcastToastLabel || msg.length == 0) return;
+    if (!self.appcastWindow || !self.appcastToastContainer || !self.appcastToastLabel || msg.length == 0) return;
     if (self.appcastToastCancelBlock) {
         dispatch_block_cancel(self.appcastToastCancelBlock);
         self.appcastToastCancelBlock = nil;
     }
-    self.appcastToastLabel.stringValue = [NSString stringWithFormat:@"  %@  ", msg];
+    self.appcastToastLabel.stringValue = msg;
     [self.appcastToastLabel sizeToFit];
-    NSSize sz = self.appcastToastLabel.frame.size;
-    CGFloat w = MAX(80.0, sz.width + 12.0);
-    CGFloat h = 23.0;
+    NSSize textSz = self.appcastToastLabel.frame.size;
+    CGFloat w = MAX(72.0, ceil(textSz.width) + 24.0);
+    CGFloat h = 24.0;
     CGFloat cw = self.appcastVideoClipView.bounds.size.width;
-    self.appcastToastLabel.frame = NSMakeRect(floor((cw - w) * 0.5), 14.0, w, h);
+    self.appcastToastContainer.frame = NSMakeRect(floor((cw - w) * 0.5), 14.0, w, h);
+    self.appcastToastLabel.frame = NSMakeRect(floor((w - textSz.width) * 0.5),
+                                              floor((h - textSz.height) * 0.5),
+                                              ceil(textSz.width),
+                                              ceil(textSz.height));
 
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.16;
-        self.appcastToastLabel.animator.alphaValue = 1.0;
+        self.appcastToastContainer.animator.alphaValue = 1.0;
     } completionHandler:nil];
 
     __weak typeof(self) weakSelf = self;
     dispatch_block_t hideBlock = dispatch_block_create(0, ^{
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.24;
-            weakSelf.appcastToastLabel.animator.alphaValue = 0.0;
+            weakSelf.appcastToastContainer.animator.alphaValue = 0.0;
         } completionHandler:nil];
     });
     self.appcastToastCancelBlock = hideBlock;
@@ -3789,6 +3924,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     self.appcastConnectingIcon = nil;
     self.appcastConnectingSpinner = nil;
     self.appcastControlsHint = nil;
+    self.appcastToastContainer = nil;
     self.appcastToastLabel = nil;
     self.appcastPackage = nil;
     self.appcastAppLabel = nil;
@@ -3840,6 +3976,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 - (void)windowDidResignKey:(NSNotification *)notification {
     if (notification.object == self.appcastWindow) {
         self.appcastWindowActive = NO;
+        [self.appcastView releaseHeldModifiers];
         [self updateFloatingPillVisibility];
     }
 }
@@ -4279,7 +4416,18 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
     if (clip.length > 0) {
         [self sendDaemonCommand:@{@"cmd": @"appcast_clipboard", @"text": clip}];
-        [self showStreamToast:@"Clipboard sent"];
+        // Wait briefly for Android's ClipboardManager.setPrimaryClip to commit, then
+        // send Ctrl+V (KEYCODE_CTRL_LEFT=113 + KEYCODE_V=50) so it pastes into the focused field!
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            RelayApp *s = weakSelf;
+            if (!s || !s.appcastWindow) return;
+            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(0)}];
+            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(50),  @"action": @(0)}];
+            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(50),  @"action": @(1)}];
+            [s sendDaemonCommand:@{@"cmd": @"appcast_key", @"keycode": @(113), @"action": @(1)}];
+        });
+        [self showStreamToast:@"Pasted"];
     }
 }
 
