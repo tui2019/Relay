@@ -316,6 +316,7 @@ struct SharedState {
     rssi: Option<i32>,
     instant_hotspot_flag: bool,
     battery_percent: Option<i32>,
+    battery_updated_at: Option<std::time::Instant>,
     cell_provider: Option<String>,
     hotspot_available: bool,
     hotspot_active: bool,
@@ -1713,6 +1714,22 @@ async fn run_devicelink_session(
                 let wall_elapsed = last_rx_wall.elapsed().unwrap_or_default();
                 if last_rx_at.elapsed() > Duration::from_secs(12) || wall_elapsed > Duration::from_secs(16) {
                     break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
+                }
+                // Expire cached BLE battery percentage after 5 minutes without a fresh probe so
+                // the menu bar never displays a frozen percentage during long Wi-Fi LAN sessions.
+                {
+                    let mut st = state.lock().await;
+                    if st.battery_percent.is_some()
+                        && st
+                            .battery_updated_at
+                            .map(|t| t.elapsed() > Duration::from_secs(300))
+                            .unwrap_or(true)
+                    {
+                        st.battery_percent = None;
+                        st.battery_updated_at = None;
+                        st.cell_provider = None;
+                        st.emit_status();
+                    }
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
@@ -4158,6 +4175,9 @@ async fn main() {
                                     st.wifi_share_available = false;
                                     st.wifi_share_ssid = None;
                                     st.wifi_share_password = None;
+                                    st.battery_percent = None;
+                                    st.battery_updated_at = None;
+                                    st.cell_provider = None;
                                     log_msg("Phone not advertising Instant Hotspot/Wi-Fi right now");
                                     Err("__SKIP_PROBE__".into())
                                 } else {
@@ -4193,6 +4213,7 @@ async fn main() {
                                         let mut st = state.lock().await;
                                         if tr.battery_percent.is_some() {
                                             st.battery_percent = tr.battery_percent;
+                                            st.battery_updated_at = Some(std::time::Instant::now());
                                         }
                                         if tr.cell_provider.is_some() {
                                             st.cell_provider = tr.cell_provider.clone();
@@ -4320,6 +4341,9 @@ async fn main() {
                 st.ble_nearby = false;
                 st.devicelink_connected = false;
                 st.peripheral_id = None;
+                st.battery_percent = None;
+                st.battery_updated_at = None;
+                st.cell_provider = None;
                 st.emit_status();
             }
             let _ = tokio::time::timeout(Duration::from_secs(3), cancel_dl_rx.recv()).await;
@@ -4373,6 +4397,7 @@ async fn main() {
                     let mut st = state.lock().await;
                     if tr.battery_percent.is_some() {
                         st.battery_percent = tr.battery_percent;
+                        st.battery_updated_at = Some(std::time::Instant::now());
                     }
                     if tr.cell_provider.is_some() {
                         st.cell_provider = tr.cell_provider;
@@ -4402,7 +4427,12 @@ async fn main() {
         } else {
             {
                 let mut st = state.lock().await;
-                if st.hotspot_available || st.hotspot_active || st.wifi_share_available || st.phone_wifi_connected == Some(false) {
+                if st.hotspot_available
+                    || st.hotspot_active
+                    || st.wifi_share_available
+                    || st.phone_wifi_connected == Some(false)
+                    || st.battery_percent.is_some()
+                {
                     st.hotspot_available = false;
                     st.hotspot_active = false;
                     st.hotspot_ssid = None;
@@ -4410,6 +4440,9 @@ async fn main() {
                     st.wifi_share_ssid = None;
                     st.wifi_share_password = None;
                     st.phone_wifi_connected = None;
+                    st.battery_percent = None;
+                    st.battery_updated_at = None;
+                    st.cell_provider = None;
                     st.emit_status();
                 }
             }

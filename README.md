@@ -1,54 +1,90 @@
-# Relay
+<p align="center">
+  <img src="app/icons/AppIcon.png" width="96" height="96" alt="Relay app icon" />
+</p>
 
-Native **Android Cross-Device Services** client for **macOS** — no Android companion app and no root required.
+<h1 align="center">Relay</h1>
 
-Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, `Nearby Connections` over BLE Weave + UKEY2 + Wi-Fi LAN, `DeviceLink`, `NotificationSyncRpcService`, `QuickAccessService`, and `nearby.sharedconnectivity`) directly from a lightweight Rust daemon and native macOS menu bar app.
+<p align="center">
+  <strong>Native Android Cross-Device Services for macOS</strong><br/>
+  App mirroring, notifications, Finder file access, DND/clipboard sync, and Instant Hotspot — no Android companion app and no root required.
+</p>
 
-## Features
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-12%2B%20(Apple%20Silicon%20%26%20Intel)-000000?logo=apple&logoColor=white" alt="macOS 12+" />
+  <img src="https://img.shields.io/badge/Android-17%2B%20(Stock%20GMS)-3DDC84?logo=android&logoColor=white" alt="Android 17+" />
+  <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+</p>
 
-- **Native Google Sign-In & Auto-Syncing Keys**: Built-in `WKWebView` sign-in (`Sign in with Google...`) syncs your account's Nearby Presence v3 credentials directly from `nearbypresence-pa.googleapis.com`, registers your Mac as a laptop in Android Cross-Device Services, and automatically refreshes keys in the background before their 5-day expiry.
-- **Instant Hotspot & Instant Wi-Fi**: One-click **Start Instant Hotspot**, **Stop Instant Hotspot** (cleanly disables the phone's SoftAP over BLE), live battery `%` in the menu bar, and **Connect to Phone's Wi-Fi** when your phone is on a shareable Wi-Fi network.
-- **Native macOS Notification Center Sync**: Real-time Android notifications delivered straight into macOS Notification Center with inline **Reply** and **Dismiss on Phone** synced back to your Android device.
-- **Native Finder Integration (Read/Write)**: Exposes your Android phone's internal storage (`/sdcard`) in Finder's **Locations** sidebar via a native macOS `NSFileProviderReplicatedExtension` (`RelayFileProvider.appex`) with full read, write, create, rename, move, and delete support.
+---
+
+Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, `Nearby Connections`, `DeviceLink`, `AmbientStreaming` / `AppCast`, `CompanionTransportService`, and `SharedConnectivity`) directly from a lightweight Rust daemon and native AppKit menu bar app.
+
+## Features & Compatibility
+
+> **Android version requirement:** Most `DeviceLink` features (App Mirroring, Finder Files, Notification Sync, DND & Clipboard Sync) rely on Google's **Android 17+** `AmbientStreaming` / Cross-Device Services stack. BLE `SharedConnectivity` features (Instant Hotspot, Instant Wi-Fi, Battery) work on older Android versions with stock Google Play Services.
+
+| Feature | Same Wi-Fi LAN | Bluetooth LE only | Android | Status / Notes |
+|---|:---:|:---:|:---:|---|
+| **App Mirroring (AppCast)** | ✅ | ❌ | 17+ | H.264/HEVC video, Opus audio, touch/scroll/keyboard, resize, click-notification to open. Requires attestation keybox. |
+| **Notification Sync** | ✅ | ❌ | 17+ | Native macOS banners with Android app/sender icons, inline **Reply**, **Dismiss**, and click-to-stream in AppCast. |
+| **Finder File Access** | ✅ | ❌ | 17+ | Read/write native macOS `FileProvider` in Finder's **Locations** sidebar (`/sdcard`). |
+| **Do Not Disturb Sync** | ✅ | ❌ | 17+ | Bidirectional macOS Focus ↔ Android DND. Requires attestation keybox + macOS Shortcuts. |
+| **Universal Clipboard** | ✅ | ❌ | 17+ | Bidirectional text sync (plus in-stream AppCast clipboard). Requires attestation keybox & phone rollout. |
+| **Instant Hotspot** | — | ✅ | 11+ | One-click start & remote stop over BLE anywhere. |
+| **Instant Wi-Fi Share** | — | ✅ | 11+ | One-click join when phone is on a shareable WPA2/WPA3 network. |
+| **Live Battery %** | —\* | ✅ | 11+ | Shown in menu bar while phone advertises BLE `SharedConnectivity` (cellular or personal Wi-Fi). |
+| **Task Handoff ("Continue on…")** | 🚧 | ❌ | 17+ | *Not implemented yet* (protocol advertised by phone; web/app handoff planned). |
+| **Quick Share (Nearby Share)** | 🚧 | 🚧 | 10+ | *Not implemented* — use Finder File Access for drag-and-drop with your own phone. |
+| **Cellular Phone Call Sync** | ❌ | ❌ | — | *Not supported by Google's `AmbientStreaming` protocol* (incoming call notifications still sync). |
+
+<sub>*Why Wi-Fi LAN only for `DeviceLink`? Google's GMS enforces a `WIFI_LAN`-only policy for `com.google.ambient.streaming` (rejecting Wi-Fi Direct / Hotspot upgrades even on genuine Android Desktop / Googlebook devices). Off-LAN, use **Instant Hotspot** over BLE.</sub>
+
+---
 
 ## Requirements
 
-- **macOS 12+** (tested on macOS 14 Sonoma) with Bluetooth LE and Wi-Fi
-- **Android phone** with Google Play Services & **Cross-device services** enabled (*Settings → Google → Devices & sharing → Cross-device services*) — works on stock, unrooted Android devices
-- **Build tools**: Rust (`cargo`), Xcode Command Line Tools (`clang`, `codesign`)
+- **macOS 12+** (Apple Silicon or Intel) with Bluetooth LE and Wi-Fi
+- **Android 17+** with stock Google Play Services & **Cross-device services** enabled *(Settings → Google → Devices & sharing → Cross-device services; BLE Hotspot / Wi-Fi Share also work on Android 11+)*
+- **Attestation Keybox (`keybox.xml`)** — required by Android 17+ to unlock **App Mirroring**, **DND Sync**, and **Universal Clipboard** *(Notification Sync, Finder Files, and Instant Hotspot work without one)*
+- **Build tools** *(if building from source)*: Rust (`cargo`) and Xcode Command Line Tools (`clang`, `codesign`)
 
-> **Network note (Wi-Fi LAN vs Wi-Fi Direct):**
-> - **Instant Hotspot, Instant Wi-Fi, and Battery Status** work over **Bluetooth LE** anywhere (no shared Wi-Fi required).
-> - **Notification Sync and Finder File Access (`DeviceLink`)** require your Mac and Android phone to be reachable on the **same local Wi-Fi network** (macOS does not expose public Wi-Fi Direct / P2P Group Client APIs for Android's Wi-Fi Direct fallback).
+---
 
-## Download or Build
+## Quick Start
 
-### Prebuilt Universal `.app` (Apple Silicon + Intel)
-Every commit builds a Universal (`arm64` + `x86_64`) `Relay.app` via GitHub Actions — grab `Relay-macos-universal.zip` from the latest workflow run under the **Actions** tab (or **Releases** for tagged versions).
+### Option 1: Prebuilt Universal `.app` (Apple Silicon + Intel)
+Download `Relay-macos-universal.zip` from the latest **Actions** workflow run or **Releases** page, unzip, and move `Relay.app` to `/Applications`.
 
-### Build from Source
+### Option 2: Build from Source
 
 ```bash
 git clone https://github.com/tui2019/Relay.git
 cd Relay
-./app/build_app.sh
+./app/build_app.sh          # add --universal for arm64 + x86_64
 open app/Relay.app
 ```
 
-*(Pass `./app/build_app.sh --universal` to build a Universal `arm64` + `x86_64` bundle locally.)*
+### First Launch
+1. Open **Relay**, grant **Bluetooth**, **Local Network**, and **Notifications** permissions when prompted.
+2. Click the Relay menu bar icon → **Sign in with Google…** — Relay automatically syncs your Nearby Presence keys and keeps them refreshed in the background.
 
-On first launch:
-1. Grant **Bluetooth**, **Local Network**, and **Notifications** permissions when macOS prompts.
-2. Click the Relay icon in the menu bar → **Sign in with Google...**
-3. Relay automatically syncs your Nearby Presence keys and connects when your Android phone is nearby.
+<details>
+<summary><strong>Attestation Keybox & DND Shortcuts Setup</strong></summary>
+
+- **Attestation Keybox (`keybox.xml`)**: Required for AppCast, DND Sync, and Universal Clipboard. Import via **Relay → Settings → Attestation Keybox → Import keybox.xml…** (validated locally for chain integrity and expiry — never submitted to Google; *automatic keybox download/updates planned*).
+- **Do Not Disturb Sync**: Import the 3 included Shortcuts from [`shortcuts/`](shortcuts/) (`Relay DND On`, `Relay DND Off`, `Relay DND Status`) into macOS **Shortcuts.app** so Relay can read and toggle macOS Focus cleanly.
+
+</details>
+
+---
 
 ## Architecture
 
 | Component | Path | Role |
 |---|---|---|
-| Rust Protocol Core & Daemon | [`core/`](core/) | Nearby Presence LDT-XTS-AES-256 decryption, UKEY2 ECDH-P256 handshake, BLE Weave framing, Nearby Connections Wi-Fi LAN upgrade, `DeviceLink` RPC multiplexer (`NotificationSync`, `QuickAccess`), Instant Hotspot tether client, loopback FileProvider/WebDAV API, and pure-Rust Google OAuth + `NearbyPresenceService` HTTP/2 gRPC sync |
-| macOS BLE / Wi-Fi Bridge | [`bridge/`](bridge/) | Lightweight CoreBluetooth (`0xFCF1` scan + `0xFEF3` Weave GATT) and CoreWLAN helper |
-| Native macOS App & Finder Extension | [`app/`](app/) | Menu bar UI (`Relay.m`), embedded `WKWebView` sign-in, `UNUserNotificationCenter` integration, and native `NSFileProviderReplicatedExtension` (`RelayFileProvider.m`) |
+| **Rust Core & Daemon** | [`core/`](core/) | Nearby Presence V0 LDT (AES-128 XEX) decryption, UKEY2 ECDH-P256 handshake, BLE Weave framing, Nearby Connections Wi-Fi LAN upgrade, `DeviceLink` RPC multiplexer (`NotificationSync`, `QuickAccess`, `AppCast`, `CompanionTransport`), OpenScreen Cast Streaming (H.264/HEVC + Opus), CDM `SecureChannel` (Submerge CRDT DND + Universal Clipboard), Instant Hotspot client, loopback FileProvider API, and Google OAuth + `NearbyPresenceService` gRPC sync. |
+| **BLE / Wi-Fi Bridge** | [`bridge/`](bridge/) | Lightweight CoreBluetooth (`0xFCF1` / `0xFEF3`) and CoreWLAN helper. |
+| **Native macOS App** | [`app/`](app/) | Pure AppKit menu bar UI & popover (`Relay.m`), VideoToolbox/AudioQueue AppCast player, `WKWebView` sign-in, `UNUserNotificationCenter` integration, Launch at Login, and native Finder `NSFileProviderReplicatedExtension` (`RelayFileProvider.m`). |
 
 ## Running Tests
 
@@ -59,8 +95,8 @@ cargo test --all-targets
 
 ## Security & Privacy
 
-- Account tokens and synced Nearby Presence credentials are stored locally under `~/Library/Application Support/Relay/` with owner-only `0600` permissions and are never logged.
-- All local device-to-device traffic is end-to-end encrypted with UKEY2 (`D2DConnectionContext`, AES-256-CBC + HMAC-SHA256) and authenticated with `PresenceConnectionAuthenticator`.
+- Account tokens, synced Nearby Presence keys, and optional `keybox.xml` are stored locally under `~/Library/Application Support/Relay/` with `0600` owner-only permissions and are never logged.
+- All local traffic is end-to-end encrypted (`D2DConnectionContext` AES-256-CBC + HMAC-SHA256, `CDM` AES-256-GCM-SIV, and AppCast AES-256-GCM control/touch + AES-128-CTR media).
 
 ## License
 
