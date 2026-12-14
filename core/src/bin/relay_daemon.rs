@@ -113,6 +113,8 @@ enum DaemonCommand {
     },
     StartAppcast {
         package_name: String,
+        #[serde(default)]
+        notification_key: Option<String>,
         width: Option<i32>,
         height: Option<i32>,
         dpi: Option<i32>,
@@ -178,6 +180,8 @@ struct StatusSnapshot {
     device_name: String,
     ble_nearby: bool,
     devicelink_connected: bool,
+    lan_connecting: bool,
+    phone_wifi_connected: Option<bool>,
     rssi: Option<i32>,
     battery_percent: Option<i32>,
     cell_provider: Option<String>,
@@ -307,6 +311,8 @@ struct SharedState {
     peripheral_id: Option<String>,
     ble_nearby: bool,
     devicelink_connected: bool,
+    lan_connecting: bool,
+    phone_wifi_connected: Option<bool>,
     rssi: Option<i32>,
     instant_hotspot_flag: bool,
     battery_percent: Option<i32>,
@@ -346,6 +352,8 @@ impl SharedState {
             },
             ble_nearby: self.ble_nearby,
             devicelink_connected: self.devicelink_connected,
+            lan_connecting: self.lan_connecting,
+            phone_wifi_connected: self.phone_wifi_connected,
             rssi: self.rssi,
             battery_percent: self.battery_percent,
             cell_provider: self.cell_provider.clone(),
@@ -1666,6 +1674,8 @@ async fn run_devicelink_session(
     {
         let mut st = state.lock().await;
         st.devicelink_connected = true;
+        st.lan_connecting = false;
+        st.phone_wifi_connected = Some(true);
         st.attestation_sent = false;
         st.appcast_available = false;
         st.peer_lan_addr = peer_lan_addr;
@@ -1684,8 +1694,8 @@ async fn run_devicelink_session(
     let mut qa_pending: HashMap<i64, PendingQaRpc> = HashMap::new();
     let mut appcast_pending: HashMap<i64, PendingAppCastRpc> = HashMap::new();
     let mut keepalive_tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(15),
-        Duration::from_secs(15),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
     );
     let mut ka_seq: u32 = 1;
     let mut last_rx_at = tokio::time::Instant::now();
@@ -1697,15 +1707,16 @@ async fn run_devicelink_session(
                 break Ok(());
             }
             _ = keepalive_tick.tick() => {
-                // Detect silently dropped / half-open Wi-Fi LAN TCP connections (including after
-                // macOS sleep where monotonic `Instant` pauses while wall-clock advances).
+                // Detect silently dropped / half-open Wi-Fi LAN TCP connections quickly (~5-12s)
+                // when the phone turns off Wi-Fi or leaves the LAN without sending a TCP FIN
+                // (including after macOS sleep where monotonic `Instant` pauses).
                 let wall_elapsed = last_rx_wall.elapsed().unwrap_or_default();
-                if last_rx_at.elapsed() > Duration::from_secs(38) || wall_elapsed > Duration::from_secs(42) {
+                if last_rx_at.elapsed() > Duration::from_secs(12) || wall_elapsed > Duration::from_secs(16) {
                     break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
-                match tokio::time::timeout(Duration::from_secs(5), write_framed_half(&mut tcp_write, &ka_enc)).await {
+                match tokio::time::timeout(Duration::from_secs(4), write_framed_half(&mut tcp_write, &ka_enc)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => break Err(format!("TCP keepalive failed: {e}")),
                     Err(_) => break Err("TCP keepalive write timed out".into()),
@@ -2613,6 +2624,7 @@ async fn run_devicelink_session(
     {
         let mut st = state.lock().await;
         st.devicelink_connected = false;
+        st.lan_connecting = false;
         st.attestation_sent = false;
         st.appcast_available = false;
         st.peer_lan_addr = None;
@@ -3158,6 +3170,7 @@ async fn main() {
         let cdm_dnd_tx = cdm_dnd_tx.clone();
         let active_appcast = active_appcast.clone();
         let cancel_dl_tx = cancel_dl_tx.clone();
+        let dl_connected = dl_connected.clone();
         let just_joined_hotspot = just_joined_hotspot.clone();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
@@ -3517,23 +3530,35 @@ async fn main() {
                     }
                     DaemonCommand::StartAppcast {
                         package_name,
+                        notification_key,
                         width,
                         height,
                         dpi,
                     } => {
-                        // Fast path: if an AppCast session is ALREADY active, switch apps directly
-                        // via LaunchApp on the existing encrypted TCP control channel (instant,
-                        // zero VirtualDevice/MediaCodec teardown race!).
+                        let notif_key = notification_key.filter(|k| !k.is_empty());
+                        // Fast path: if an AppCast session is ALREADY active, switch apps/notifications
+                        // directly on the existing encrypted TCP control channel (instant, zero teardown race!).
                         let reuse_tx = active_appcast
                             .lock()
                             .await
                             .as_ref()
                             .map(|ac| ac.control_tx.clone());
                         if let Some(ctrl_tx) = reuse_tx {
-                            if ctrl_tx.launch_app(&package_name).await.is_ok() {
-                                log_msg(format!(
-                                    "Switched active AppCast session to {package_name} via LaunchApp"
-                                ));
+                            let send_res = if let Some(ref nk) = notif_key {
+                                ctrl_tx.launch_notification(nk, -1).await
+                            } else {
+                                ctrl_tx.launch_app(&package_name).await
+                            };
+                            if send_res.is_ok() {
+                                if let Some(ref nk) = notif_key {
+                                    log_msg(format!(
+                                        "Switched active AppCast session to notification ({nk}) via LaunchNotification"
+                                    ));
+                                } else {
+                                    log_msg(format!(
+                                        "Switched active AppCast session to {package_name} via LaunchApp"
+                                    ));
+                                }
                                 continue;
                             }
                         }
@@ -3674,8 +3699,13 @@ async fn main() {
                             ));
 
                             let ctrl_tx = ctrl_conn.tx_handle();
-                            ctrl_tx.launch_app(&package_name).await?;
-                            log_msg(format!("Sent LaunchApp({package_name}) over AppCast control channel"));
+                            if let Some(ref nk) = notif_key {
+                                ctrl_tx.launch_notification(nk, -1).await?;
+                                log_msg(format!("Sent LaunchNotification({nk}, -1) over AppCast control channel"));
+                            } else {
+                                ctrl_tx.launch_app(&package_name).await?;
+                                log_msg(format!("Sent LaunchApp({package_name}) over AppCast control channel"));
+                            }
 
                             let (video_tx, video_rx) = mpsc::channel::<AppCastVideoFrame>(64);
                             let (audio_tx, audio_rx) = mpsc::channel::<AppCastAudioFrame>(128);
@@ -3787,8 +3817,8 @@ async fn main() {
                             }
                             Err(e) => {
                                 log_msg(format!("StartAppcast failed: {e}"));
-                                if e.contains("Timed out waiting for EstablishOpenScreenConnection") {
-                                    log_msg("DeviceLink RPC timed out; recycling DeviceLink connection...");
+                                if e.contains("Timed out") {
+                                    log_msg("AppCast connection timed out; recycling stale DeviceLink...");
                                     let _ = cancel_dl_tx.try_send(());
                                 }
                                 emit_json(&DaemonEvent::ActionResult {
@@ -4169,6 +4199,9 @@ async fn main() {
                                         }
                                         st.hotspot_available = tr.hotspot_available;
                                         st.hotspot_active = tr.hotspot_active;
+                                        if tr.is_wifi_connected.is_some() {
+                                            st.phone_wifi_connected = tr.is_wifi_connected;
+                                        }
                                         if tr.hotspot_ssid.is_some() {
                                             st.hotspot_ssid = tr.hotspot_ssid.clone();
                                         } else if !tr.hotspot_active {
@@ -4177,6 +4210,12 @@ async fn main() {
                                         st.wifi_share_available = tr.wifi_share_available;
                                         st.wifi_share_ssid = tr.wifi_share_ssid.clone();
                                         st.wifi_share_password = tr.wifi_share_password.clone();
+                                    }
+                                    if tr.is_wifi_connected == Some(false)
+                                        && dl_connected.load(Ordering::Relaxed)
+                                    {
+                                        log_msg("Phone reported Wi-Fi off over BLE; closing stale DeviceLink...");
+                                        let _ = cancel_dl_tx.try_send(());
                                     }
                                     if mode == TetherMode::StartHotspot {
                                         if let (Some(ssid), Some(pass)) =
@@ -4340,6 +4379,7 @@ async fn main() {
                     }
                     st.hotspot_available = tr.hotspot_available;
                     st.hotspot_active = tr.hotspot_active;
+                    st.phone_wifi_connected = tr.is_wifi_connected;
                     if tr.hotspot_ssid.is_some() {
                         st.hotspot_ssid = tr.hotspot_ssid;
                     } else if !tr.hotspot_active {
@@ -4362,13 +4402,14 @@ async fn main() {
         } else {
             {
                 let mut st = state.lock().await;
-                if st.hotspot_available || st.hotspot_active || st.wifi_share_available {
+                if st.hotspot_available || st.hotspot_active || st.wifi_share_available || st.phone_wifi_connected == Some(false) {
                     st.hotspot_available = false;
                     st.hotspot_active = false;
                     st.hotspot_ssid = None;
                     st.wifi_share_available = false;
                     st.wifi_share_ssid = None;
                     st.wifi_share_password = None;
+                    st.phone_wifi_connected = None;
                     st.emit_status();
                 }
             }
@@ -4380,12 +4421,22 @@ async fn main() {
         // keep BLE 100% free so Start/Stop Instant Hotspot execute immediately!
         let _ = just_joined_hotspot.swap(false, Ordering::Relaxed);
         if phone_on_cellular_only {
-            let _ = tokio::time::timeout(Duration::from_secs(15), cancel_dl_rx.recv()).await;
+            {
+                let mut st = state.lock().await;
+                st.lan_connecting = false;
+                st.emit_status();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(6), cancel_dl_rx.recv()).await;
             continue;
         }
 
         // Now establish persistent DeviceLink over Wi-Fi LAN TCP (BLE is freed right after upgrade!)
         while cancel_dl_rx.try_recv().is_ok() {}
+        {
+            let mut st = state.lock().await;
+            st.lan_connecting = true;
+            st.emit_status();
+        }
         let mut did_connect_tcp = false;
         let dl_res = run_devicelink_session(
             &mac_bridge,
@@ -4406,6 +4457,13 @@ async fn main() {
             &mut did_connect_tcp,
         )
         .await;
+        {
+            let mut st = state.lock().await;
+            if st.lan_connecting {
+                st.lan_connecting = false;
+                st.emit_status();
+            }
+        }
 
         if did_connect_tcp {
             dl_fail_streak = 0;

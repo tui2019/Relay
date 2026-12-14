@@ -928,6 +928,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, copy) NSString *deviceName;
 @property (nonatomic, assign) BOOL bleNearby;
 @property (nonatomic, assign) BOOL deviceLinkConnected;
+@property (nonatomic, assign) BOOL lanConnecting;
+@property (nonatomic, strong) NSNumber *phoneWifiConnected;
 @property (nonatomic, strong) NSNumber *rssi;
 @property (nonatomic, strong) NSNumber *batteryPercent;
 @property (nonatomic, copy) NSString *cellProvider;
@@ -977,6 +979,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 - (NSImage *)iconForPackage:(NSString *)pkg label:(NSString *)label size:(CGFloat)size;
 - (NSString *)labelForPackage:(NSString *)pkg;
 - (void)launchAppWithPackage:(NSString *)pkg label:(NSString *)label;
+- (void)launchAppWithPackage:(NSString *)pkg label:(NSString *)label notificationKey:(nullable NSString *)notifKey;
 - (void)onGoogleSignIn:(id)sender;
 - (void)onSyncCredentials:(id)sender;
 - (void)onGoogleSignOut:(id)sender;
@@ -1015,7 +1018,9 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) NSView *statusDot;
 @property (nonatomic, strong) NSTextField *deviceTitleField;
 @property (nonatomic, strong) NSTextField *connectionSubField;
+@property (nonatomic, strong) RelayHoverButton *refreshBtn;
 @property (nonatomic, strong) NSView *quickActionsContainer;
+@property (nonatomic, strong) NSView *topDivider;
 
 // Apps area
 @property (nonatomic, strong) NSView *appsLoadedArea;
@@ -1155,6 +1160,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     refreshBtn.toolTip = @"Refresh Status";
     refreshBtn.onClick = ^{ [weakSelf.app onRefreshStatus:nil]; };
     [refreshBtn refreshAppearance];
+    self.refreshBtn = refreshBtn;
     [v addSubview:refreshBtn];
 
     // 2. Quick Actions Row (compact left-aligned pills, 28pt tall — never stretched awkwardly!)
@@ -1163,7 +1169,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 
     // Divider below quick actions (y = 374)
     CGFloat contentTopY = kPopoverHeight - 92.0;
-    [v addSubview:[self makeDividerAtY:contentTopY width:kPopoverWidth]];
+    self.topDivider = [self makeDividerAtY:contentTopY width:kPopoverWidth];
+    [v addSubview:self.topDivider];
 
     // 3a. Loaded Apps Area (y = 34..374)
     CGFloat footerH = 34.0;
@@ -1404,6 +1411,35 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     return MAX(78.0, MIN(136.0, 12.0 + 13.0 + 6.0 + textW + 12.0));
 }
 
+- (void)layoutMainContainerForHeight:(CGFloat)targetH {
+    CGFloat footerH = 34.0;
+    CGFloat contentTopY = targetH - 92.0;
+    CGFloat appsH = MAX(60.0, contentTopY - footerH);
+
+    self.mainContainer.frame = NSMakeRect(0, 0, kPopoverWidth, targetH);
+    self.statusDot.frame = NSMakeRect(14, targetH - 25, 7, 7);
+    self.deviceTitleField.frame = NSMakeRect(28, targetH - 26, kPopoverWidth - 72, 16);
+    self.connectionSubField.frame = NSMakeRect(28, targetH - 40, kPopoverWidth - 72, 13);
+    self.refreshBtn.frame = NSMakeRect(kPopoverWidth - 36, targetH - 35, 24, 24);
+    self.quickActionsContainer.frame = NSMakeRect(12, targetH - 82, kPopoverWidth - 24, 28);
+    self.topDivider.frame = NSMakeRect(0, contentTopY, kPopoverWidth, 1.0);
+    self.appsPlaceholderArea.frame = NSMakeRect(0, footerH, kPopoverWidth, appsH);
+
+    if (targetH < 300.0) {
+        // Compact BLE-only / disconnected layout (zero wasted vertical space)
+        self.loadingSpinner.frame = NSMakeRect((kPopoverWidth - 16) * 0.5, appsH - 26, 16, 16);
+        self.placeholderIcon.frame = NSMakeRect((kPopoverWidth - 20) * 0.5, appsH - 28, 20, 20);
+        self.placeholderLabel.frame = NSMakeRect(16, appsH - 49, kPopoverWidth - 32, 17);
+        self.placeholderSubtitle.frame = NSMakeRect(16, appsH - 66, kPopoverWidth - 32, 15);
+    } else {
+        self.loadingSpinner.frame = NSMakeRect((kPopoverWidth - 18) * 0.5, appsH * 0.5 + 8, 18, 18);
+        self.placeholderIcon.frame = NSMakeRect((kPopoverWidth - 26) * 0.5, appsH * 0.5 + 6, 26, 26);
+        self.placeholderLabel.frame = NSMakeRect(20, appsH * 0.5 - 20, kPopoverWidth - 40, 18);
+        self.placeholderSubtitle.frame = NSMakeRect(20, appsH * 0.5 - 38, kPopoverWidth - 40, 16);
+        self.importKeyboxCta.frame = NSMakeRect((kPopoverWidth - 160) * 0.5, appsH * 0.5 - 70, 160, 24);
+    }
+}
+
 - (void)reloadAll {
     if (!self.isViewLoaded) return;
     RelayApp *a = self.app;
@@ -1420,9 +1456,13 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         return;
     }
 
-    self.preferredContentSize = NSMakeSize(kPopoverWidth, kPopoverHeight);
+    BOOL useCompactMain = (!self.showingSettings && !a.deviceLinkConnected);
+    CGFloat targetH = useCompactMain ? 204.0 : kPopoverHeight;
+    [self layoutMainContainerForHeight:targetH];
+
+    self.preferredContentSize = NSMakeSize(kPopoverWidth, targetH);
     if (a.statusPopover.isShown) {
-        a.statusPopover.contentSize = NSMakeSize(kPopoverWidth, kPopoverHeight);
+        a.statusPopover.contentSize = NSMakeSize(kPopoverWidth, targetH);
     }
 
     self.signedOutContainer.hidden = YES;
@@ -1457,7 +1497,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     }
     __weak typeof(self) weakSelf = self;
     NSMutableArray<NSDictionary *> *specs = [NSMutableArray array];
-    BOOL filesEnabled = a.fileProviderActive || a.fallbackMounted || a.deviceLinkConnected;
+    BOOL filesEnabled = a.deviceLinkConnected;
     [specs addObject:@{
         @"icon": @"folder.fill",
         @"title": @"Files",
@@ -1606,16 +1646,29 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
             setIcon(@"personalhotspot", [NSColor systemGreenColor]);
             self.placeholderLabel.stringValue = @"Connected via Instant Hotspot";
             self.placeholderLabel.textColor = [NSColor labelColor];
-            self.placeholderSubtitle.stringValue = @"App mirroring requires shared Wi-Fi";
+            self.placeholderSubtitle.stringValue = @"App streaming only works on Wi-Fi LAN";
             self.placeholderSubtitle.hidden = NO;
             self.importKeyboxCta.hidden = YES;
-        } else if (a.bleNearby) {
+        } else if (a.bleNearby && a.lanConnecting) {
             self.loadingSpinner.hidden = NO;
             [self.loadingSpinner startAnimation:nil];
             self.placeholderIcon.hidden = YES;
             self.placeholderLabel.stringValue = [NSString stringWithFormat:@"Connecting to %@…", a.deviceName ?: @"phone"];
             self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
-            self.placeholderSubtitle.stringValue = @"Upgrading BLE to Wi-Fi LAN";
+            self.placeholderSubtitle.stringValue = @"Connecting over Wi-Fi LAN";
+            self.placeholderSubtitle.hidden = NO;
+            self.importKeyboxCta.hidden = YES;
+        } else if (a.bleNearby) {
+            self.loadingSpinner.hidden = YES;
+            [self.loadingSpinner stopAnimation:nil];
+            setIcon(@"wifi.slash", [NSColor.secondaryLabelColor colorWithAlphaComponent:0.80]);
+            self.placeholderLabel.stringValue = @"App streaming only works on Wi-Fi LAN";
+            self.placeholderLabel.textColor = [NSColor labelColor];
+            if (a.phoneWifiConnected != nil && ![a.phoneWifiConnected boolValue]) {
+                self.placeholderSubtitle.stringValue = [NSString stringWithFormat:@"%@ is not connected to Wi-Fi", a.deviceName ?: @"Phone"];
+            } else {
+                self.placeholderSubtitle.stringValue = @"Connect both devices to the same Wi-Fi";
+            }
             self.placeholderSubtitle.hidden = NO;
             self.importKeyboxCta.hidden = YES;
         } else {
@@ -1624,7 +1677,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
             setIcon(@"iphone.slash", [NSColor.secondaryLabelColor colorWithAlphaComponent:0.75]);
             self.placeholderLabel.stringValue = [NSString stringWithFormat:@"Searching for %@…", a.deviceName ?: @"phone"];
             self.placeholderLabel.textColor = [NSColor secondaryLabelColor];
-            self.placeholderSubtitle.hidden = YES;
+            self.placeholderSubtitle.stringValue = @"App streaming only works on Wi-Fi LAN";
+            self.placeholderSubtitle.hidden = NO;
             self.importKeyboxCta.hidden = YES;
         }
     }
@@ -2876,6 +2930,21 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                 @"cmd": @"dismiss_notification",
                 @"key": key
             }];
+        } else if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
+            // Clicking the notification banner opens that notification directly in AppCast!
+            NSString *pkg = [userInfo[@"package_name"] isKindOfClass:[NSString class]] ? userInfo[@"package_name"] : @"";
+            NSString *appLabel = [userInfo[@"app_name"] isKindOfClass:[NSString class]] ? userInfo[@"app_name"] : @"";
+            if (appLabel.length == 0 && pkg.length > 0) {
+                appLabel = [self labelForPackage:pkg];
+            }
+            if (self.appcastAvailable) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp activateIgnoringOtherApps:YES];
+                    [self launchAppWithPackage:(pkg.length > 0 ? pkg : @"notification")
+                                         label:(appLabel.length > 0 ? appLabel : self.deviceName)
+                               notificationKey:key];
+                });
+            }
         }
     }
     completionHandler();
@@ -2985,6 +3054,8 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     content.categoryIdentifier = canReply ? kNotifCategoryReply : kNotifCategoryDefault;
     content.userInfo = @{
         @"android_key": key,
+        @"package_name": pkg,
+        @"app_name": appName,
         @"reply_action_index": replyIdx,
         @"is_initial": @(isInitial)
     };
@@ -4023,15 +4094,21 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 #pragma mark - Actions
 
 - (void)launchAppWithPackage:(NSString *)pkg label:(NSString *)label {
-    if (pkg.length == 0) return;
+    [self launchAppWithPackage:pkg label:label notificationKey:nil];
+}
 
-    // Persist recents (top 4)
-    [self.recentPackages removeObject:pkg];
-    [self.recentPackages insertObject:pkg atIndex:0];
-    if (self.recentPackages.count > 4) {
-        [self.recentPackages removeObjectsInRange:NSMakeRange(4, self.recentPackages.count - 4)];
+- (void)launchAppWithPackage:(NSString *)pkg label:(NSString *)label notificationKey:(nullable NSString *)notifKey {
+    if (pkg.length == 0 && notifKey.length == 0) return;
+
+    // Persist recents (top 4) for real packages
+    if (pkg.length > 0 && ![pkg isEqualToString:@"notification"]) {
+        [self.recentPackages removeObject:pkg];
+        [self.recentPackages insertObject:pkg atIndex:0];
+        if (self.recentPackages.count > 4) {
+            [self.recentPackages removeObjectsInRange:NSMakeRange(4, self.recentPackages.count - 4)];
+        }
+        [[NSUserDefaults standardUserDefaults] setObject:self.recentPackages forKey:kRecentAppsDefaultsKey];
     }
-    [[NSUserDefaults standardUserDefaults] setObject:self.recentPackages forKey:kRecentAppsDefaultsKey];
 
     NSSize winSz = self.appcastWindow ? self.appcastWindow.contentView.bounds.size : [self preferredAppCastWindowSize];
     CGFloat scale = self.appcastWindow ? self.appcastWindow.backingScaleFactor : [NSScreen mainScreen].backingScaleFactor;
@@ -4044,13 +4121,17 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         [self showStreamToast:[NSString stringWithFormat:@"Switched to %@", label.length > 0 ? label : pkg]];
     }
 
-    [self sendDaemonCommand:@{
+    NSMutableDictionary *cmd = [@{
         @"cmd": @"start_appcast",
-        @"package_name": pkg,
+        @"package_name": pkg ?: @"",
         @"width": @(reqW),
         @"height": @(reqH),
         @"dpi": @(reqDpi)
-    }];
+    } mutableCopy];
+    if (notifKey.length > 0) {
+        cmd[@"notification_key"] = notifKey;
+    }
+    [self sendDaemonCommand:cmd];
 }
 
 - (void)onGoogleSignIn:(id)sender {
@@ -4292,6 +4373,8 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             }
             self.bleNearby = [ev[@"ble_nearby"] boolValue];
             self.deviceLinkConnected = [ev[@"devicelink_connected"] boolValue];
+            self.lanConnecting = [ev[@"lan_connecting"] boolValue];
+            self.phoneWifiConnected = [ev[@"phone_wifi_connected"] isKindOfClass:[NSNumber class]] ? ev[@"phone_wifi_connected"] : nil;
             self.rssi = [ev[@"rssi"] isKindOfClass:[NSNumber class]] ? ev[@"rssi"] : nil;
             self.batteryPercent = [ev[@"battery_percent"] isKindOfClass:[NSNumber class]] ? ev[@"battery_percent"] : nil;
             self.cellProvider = [ev[@"cell_provider"] isKindOfClass:[NSString class]] ? ev[@"cell_provider"] : nil;

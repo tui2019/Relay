@@ -289,6 +289,15 @@ impl AppCastControlTx {
         self.send_plaintext(&build_launch_app_cmd(package_name)).await
     }
 
+    pub async fn launch_notification(
+        &self,
+        notification_key: &str,
+        action_index: i32,
+    ) -> Result<(), String> {
+        self.send_plaintext(&build_launch_notification_cmd(notification_key, action_index))
+            .await
+    }
+
     pub async fn resize_display(&self, width: i32, height: i32, dpi: i32) -> Result<(), String> {
         self.send_plaintext(&build_resize_display_cmd(width, height, dpi))
             .await
@@ -685,6 +694,18 @@ pub fn build_clipboard_cmd(text: &str, html: Option<&str>) -> Vec<u8> {
     wrap_union_command(4, fb, inner)
 }
 
+/// Command type 5: LaunchNotification `{ key: string, action_index: i32 }` (`kat.java:195-239`).
+/// Passing `action_index = -1` (default) launches `notification.contentIntent` (the notification body).
+pub fn build_launch_notification_cmd(notification_key: &str, action_index: i32) -> Vec<u8> {
+    let mut fb = FbBuilder::new();
+    let key = fb.create_string(notification_key);
+    fb.start_table(2);
+    fb.add_slot_offset(0, key);
+    fb.add_slot_i32(1, action_index, -1);
+    let inner = fb.end_table();
+    wrap_union_command(5, fb, inner)
+}
+
 /// Command type 6: Back `{}` (`kat.java:171-180`).
 pub fn build_back_cmd() -> Vec<u8> {
     let mut fb = FbBuilder::new();
@@ -1044,6 +1065,21 @@ mod tests {
         let sub = fb_read_table(&launch, fb_field_pos(&launch, root, 6).unwrap()).unwrap();
         let pkg = fb_read_string(&launch, fb_field_pos(&launch, sub, 4).unwrap()).unwrap();
         assert_eq!(pkg, "com.android.chrome");
+
+        // LaunchNotification (body click: action_index = -1 default omitted)
+        let ln = build_launch_notification_cmd("0|com.whatsapp|42|null|10234", -1);
+        let root = fb_read_u32(&ln, 0).unwrap() as usize;
+        assert_eq!(ln[fb_field_pos(&ln, root, 4).unwrap()], 5);
+        let sub = fb_read_table(&ln, fb_field_pos(&ln, root, 6).unwrap()).unwrap();
+        let key = fb_read_string(&ln, fb_field_pos(&ln, sub, 4).unwrap()).unwrap();
+        assert_eq!(key, "0|com.whatsapp|42|null|10234");
+        assert!(fb_field_pos(&ln, sub, 6).is_none());
+
+        // LaunchNotification (explicit action_index = 1)
+        let ln_act = build_launch_notification_cmd("0|com.whatsapp|42|null|10234", 1);
+        let root = fb_read_u32(&ln_act, 0).unwrap() as usize;
+        let sub = fb_read_table(&ln_act, fb_field_pos(&ln_act, root, 6).unwrap()).unwrap();
+        assert_eq!(fb_read_i32(&ln_act, fb_field_pos(&ln_act, sub, 6).unwrap()).unwrap(), 1);
 
         // ResizeDisplay: slot 0 = height, slot 1 = width, slot 2 = dpi (`kat.java:94-99`)
         let resize = build_resize_display_cmd(540, 960, 240);
