@@ -429,6 +429,17 @@ impl ActiveAppCast {
         self.control_rx_task.abort();
         let _ = tokio::time::timeout(Duration::from_millis(300), &mut self.control_rx_task).await;
     }
+
+    /// Clean up media/control resources when called from inside `control_rx_task` itself
+    /// (must NOT abort/await `self.control_rx_task`, which would cancel the caller mid-cleanup!).
+    async fn shutdown_from_control_rx(mut self) {
+        self.control_tx.close().await;
+        if let Some(tx) = self.stop_openscreen.take() {
+            let _ = tx.send(());
+        }
+        self.openscreen_task.abort();
+        self.video_bridge_task.abort();
+    }
 }
 
 fn format_keybox_summary(kb: &Keybox) -> String {
@@ -3768,9 +3779,6 @@ async fn main() {
                                         }
                                         Ok(Some(RemoteControlEvent::SessionEnded)) => {
                                             log_msg("Phone ended AppCast session");
-                                            if let Some(ac) = active_for_ctrl.lock().await.take() {
-                                                ac.shutdown().await;
-                                            }
                                             {
                                                 let mut st = state_for_ctrl.lock().await;
                                                 st.appcast_active = false;
@@ -3779,6 +3787,9 @@ async fn main() {
                                             emit_json(&DaemonEvent::AppcastStopped {
                                                 reason: "Session ended on phone".into(),
                                             });
+                                            if let Some(ac) = active_for_ctrl.lock().await.take() {
+                                                ac.shutdown_from_control_rx().await;
+                                            }
                                             break;
                                         }
                                         Ok(None) => {}
@@ -3792,6 +3803,9 @@ async fn main() {
                                             emit_json(&DaemonEvent::AppcastStopped {
                                                 reason: "Control connection closed".into(),
                                             });
+                                            if let Some(ac) = active_for_ctrl.lock().await.take() {
+                                                ac.shutdown_from_control_rx().await;
+                                            }
                                             break;
                                         }
                                     }
