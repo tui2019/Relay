@@ -2802,10 +2802,23 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
 - (void)signalFileProviderRoot {
     if (!self.fileProviderActive) return;
     NSFileProviderManager *mgr = [NSFileProviderManager managerForDomain:self.fpDomain];
+    // Wake fileproviderd immediately if it entered exponential backoff while off-LAN.
+    NSError *unreachableErr = [NSError errorWithDomain:NSFileProviderErrorDomain
+                                                  code:NSFileProviderErrorServerUnreachable
+                                              userInfo:nil];
+    [mgr signalErrorResolved:unreachableErr completionHandler:^(NSError * _Nullable error) {
+        (void)error;
+    }];
+    [mgr signalEnumeratorForContainerItemIdentifier:NSFileProviderWorkingSetContainerItemIdentifier
+                                  completionHandler:^(NSError * _Nullable error) {
+                                      if (error) {
+                                          NSLog(@"Relay FileProvider signal WorkingSet error: %@", error);
+                                      }
+                                  }];
     [mgr signalEnumeratorForContainerItemIdentifier:NSFileProviderRootContainerItemIdentifier
                                   completionHandler:^(NSError * _Nullable error) {
                                       if (error) {
-                                          NSLog(@"Relay FileProvider signalEnumerator error: %@", error);
+                                          NSLog(@"Relay FileProvider signal Root error: %@", error);
                                       }
                                   }];
 }
@@ -4440,7 +4453,14 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 
             if (self.deviceLinkConnected && !wasConnected) {
                 if (self.fileProviderActive) {
-                    [self signalFileProviderRoot];
+                    // Wait ~2.5s after TCP connect so Remote DeviceLink services (QuickAccessService)
+                    // finish advertising before fileproviderd re-enumerates the working set & root.
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (weakSelf && weakSelf.deviceLinkConnected && weakSelf.fileProviderActive) {
+                            [weakSelf signalFileProviderRoot];
+                        }
+                    });
                 } else {
                     [self autoMountFallbackIfNeeded];
                 }

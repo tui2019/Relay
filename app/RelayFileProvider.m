@@ -168,13 +168,14 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
 - (void)enumerateItemsForObserver:(id<NSFileProviderEnumerationObserver>)observer
                      startingAtPage:(NSFileProviderPage)page {
     (void)page;
-    if ([self.containerId isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier] ||
-        [self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
+    if ([self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
         [observer finishEnumeratingUpToPage:nil];
         return;
     }
 
-    NSString *qaPath = pathFromIdentifier(self.containerId);
+    NSString *qaPath = [self.containerId isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier]
+        ? @"/"
+        : pathFromIdentifier(self.containerId);
     NSString *urlStr = [NSString stringWithFormat:@"%@/_api/list?path=%@",
                         kDaemonBaseURL, urlEncodeQueryValue(qaPath)];
     NSURL *url = [NSURL URLWithString:urlStr];
@@ -209,9 +210,8 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
 }
 
 - (NSData *)currentBucketSyncAnchor {
-    if ([self.containerId isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier] ||
-        [self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
-        return [@"ws-v1" dataUsingEncoding:NSUTF8StringEncoding];
+    if ([self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
+        return [@"trash-v1" dataUsingEncoding:NSUTF8StringEncoding];
     }
     long long bucket = (long long)floor([[NSDate date] timeIntervalSince1970] / 5.0);
     return [[NSString stringWithFormat:@"t-%lld", bucket] dataUsingEncoding:NSUTF8StringEncoding];
@@ -219,8 +219,7 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
 
 - (void)enumerateChangesForObserver:(id<NSFileProviderChangeObserver>)observer
                      fromSyncAnchor:(NSFileProviderSyncAnchor)syncAnchor {
-    if ([self.containerId isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier] ||
-        [self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
+    if ([self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
         [observer finishEnumeratingChangesUpToSyncAnchor:syncAnchor moreComing:NO];
         return;
     }
@@ -230,7 +229,7 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
         return;
     }
     // QuickAccessService does not expose incremental delta journals; expiring the sync
-    // anchor causes fileproviderd to re-enumerate this container cleanly and diff added/deleted files.
+    // anchor causes fileproviderd to cleanly re-enumerate and diff added/deleted items.
     NSError *expired = [NSError errorWithDomain:NSFileProviderErrorDomain
                                            code:NSFileProviderErrorSyncAnchorExpired
                                        userInfo:nil];
