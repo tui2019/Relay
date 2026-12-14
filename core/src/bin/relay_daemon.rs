@@ -700,6 +700,29 @@ impl BleWeaveConn {
         device_name: &str,
         peer_key_seed: [u8; 32],
     ) -> Result<Self, String> {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            Self::connect_inner(
+                mac_bridge,
+                peripheral_id,
+                service_id,
+                device_id,
+                device_name,
+                peer_key_seed,
+            ),
+        )
+        .await
+        .map_err(|_| "BLE Weave connect timeout (15s)".to_string())?
+    }
+
+    async fn connect_inner(
+        mac_bridge: &str,
+        peripheral_id: &str,
+        service_id: &str,
+        device_id: &str,
+        device_name: &str,
+        peer_key_seed: [u8; 32],
+    ) -> Result<Self, String> {
         let mut child = Command::new(mac_bridge)
             .arg("weave")
             .arg(peripheral_id)
@@ -730,9 +753,18 @@ impl BleWeaveConn {
                         .min(512) as u16;
                     break;
                 }
-                Some("ble_connect_failed") | Some("weave_subscribe_error") => {
+                Some("ble_connect_failed")
+                | Some("ble_disconnected")
+                | Some("weave_subscribe_error") => {
                     let _ = child.kill().await;
                     return Err(format!("BLE connect failed: {ev}"));
+                }
+                Some("bluetooth_state") => {
+                    let st = ev.get("state").and_then(|s| s.as_i64()).unwrap_or(-1);
+                    if st == 3 || st == 4 {
+                        let _ = child.kill().await;
+                        return Err(format!("Bluetooth unavailable (state={st})"));
+                    }
                 }
                 _ => {}
             }
@@ -752,14 +784,21 @@ impl BleWeaveConn {
 
         while !got_confirm {
             let ev = Self::next_mac_event(&mut lines).await?;
-            if ev.get("event").and_then(|e| e.as_str()) == Some("weave_rx") {
-                let hx = ev.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
-                let raw = hex::decode(hx).map_err(|e| e.to_string())?;
-                if let WeaveRxEvent::ConnectionConfirm { .. } =
-                    framer.feed_rx(&raw).map_err(|e| e.to_string())?
-                {
-                    got_confirm = true;
+            match ev.get("event").and_then(|e| e.as_str()) {
+                Some("weave_rx") => {
+                    let hx = ev.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw = hex::decode(hx).map_err(|e| e.to_string())?;
+                    if let WeaveRxEvent::ConnectionConfirm { .. } =
+                        framer.feed_rx(&raw).map_err(|e| e.to_string())?
+                    {
+                        got_confirm = true;
+                    }
                 }
+                Some("ble_disconnected") | Some("ble_connect_failed") => {
+                    let _ = child.kill().await;
+                    return Err("BLE disconnected before Weave confirm".into());
+                }
+                _ => {}
             }
         }
 
@@ -1422,17 +1461,25 @@ async fn run_devicelink_session(
     cancel_rx: &mut mpsc::Receiver<()>,
     did_connect_tcp: &mut bool,
 ) -> Result<(), String> {
-    let ble_guard = ble_lock.lock().await;
+    let ble_guard = tokio::select! {
+        _ = cancel_rx.recv() => return Ok(()),
+        g = ble_lock.lock() => g,
+    };
     log_msg(format!("Connecting DTDI over BLE ({peripheral_id})..."));
-    let mut conn = BleWeaveConn::connect(
-        mac_bridge,
-        peripheral_id,
-        SERVICE_ID_DTDI,
-        device_id,
-        device_name,
-        peer_key_seed,
-    )
-    .await?;
+    let mut conn = tokio::select! {
+        _ = cancel_rx.recv() => {
+            drop(ble_guard);
+            return Ok(());
+        }
+        r = BleWeaveConn::connect(
+            mac_bridge,
+            peripheral_id,
+            SERVICE_ID_DTDI,
+            device_id,
+            device_name,
+            peer_key_seed,
+        ) => r?,
+    };
     log_msg("DTDI BLE UKEY2 + PresenceAuth connected; sending wakeup...");
 
     let dtdi_channel_uuid = uuid::Uuid::new_v4().to_string();
@@ -3395,6 +3442,7 @@ async fn main() {
                             .await;
                     }
                     DaemonCommand::Reconnect => {
+                        state.lock().await.peripheral_id = None;
                         let _ = cancel_dl_tx.try_send(());
                     }
                     DaemonCommand::ImportKeybox { path } => {
@@ -4461,17 +4509,30 @@ async fn main() {
         // If Pixel advertises Instant Hotspot / Instant Wi-Fi availability bit, quickly grab
         // battery percentage, carrier, hotspot active state, and shareable Wi-Fi over BLE!
         let mut phone_on_cellular_only = false;
+        let mut tether_probe_failed = false;
         if peer.instant_hotspot_available {
             let _guard = ble_lock.lock().await;
-            match run_tether_ble(
-                &mac_bridge,
-                &peer.peripheral_id,
-                &device_id,
-                &device_name,
-                peer.key_seed,
-                TetherMode::Probe,
-            )
-            .await
+            let probe_res = tokio::select! {
+                _ = cancel_dl_rx.recv() => {
+                    tether_probe_failed = true;
+                    Err("Cancelled by reconnect".to_string())
+                }
+                r = tokio::time::timeout(
+                    Duration::from_secs(18),
+                    run_tether_ble(
+                        &mac_bridge,
+                        &peer.peripheral_id,
+                        &device_id,
+                        &device_name,
+                        peer.key_seed,
+                        TetherMode::Probe,
+                    ),
+                ) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => Err("Tether probe timeout (18s)".to_string()),
+                }
+            };
+            match probe_res
             {
                 Ok(tr) => {
                     if tr.is_wifi_connected == Some(false) {
@@ -4503,8 +4564,16 @@ async fn main() {
                     ));
                 }
                 Err(e) => {
+                    tether_probe_failed = true;
                     log_msg(format!("Tether probe failed: {e}"));
                 }
+            }
+            if tether_probe_failed {
+                // Peripheral UUID likely went stale (e.g. across macOS sleep or BLE RPA rotation).
+                // Clear it and start a fresh BLE scan instead of hammering the dead UUID!
+                state.lock().await.peripheral_id = None;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
             }
             tokio::time::sleep(Duration::from_millis(600)).await;
         } else {

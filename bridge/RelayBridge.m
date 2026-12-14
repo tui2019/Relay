@@ -79,7 +79,9 @@ static NSData *dataFromHexString(NSString *hex) {
 - (void)start {
     dispatch_queue_t bleQueue = dispatch_queue_create("relay.ble", DISPATCH_QUEUE_SERIAL);
     self.central = [[CBCentralManager alloc] initWithDelegate:self queue:bleQueue];
-    [self startMdnsBrowser];
+    if (!self.enableWeaveSession) {
+        [self startMdnsBrowser];
+    }
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
@@ -88,7 +90,17 @@ static NSData *dataFromHexString(NSString *hex) {
         @"event": @"bluetooth_state",
         @"state": @(central.state)
     });
-    if (central.state != CBManagerStatePoweredOn) return;
+    if (central.state != CBManagerStatePoweredOn) {
+        if (self.enableWeaveSession && self.didStartConnect) {
+            emitJSON(@{
+                @"source": @"macos_ble",
+                @"event": @"ble_connect_failed",
+                @"peripheral_id": self.autoConnectPeripheralUUID ?: @"",
+                @"error": @"Bluetooth powered off or resetting"
+            });
+        }
+        return;
+    }
 
     // Fast-path connect: if we already know the peripheral UUID from our scan, retrieve it
     // directly from CoreBluetooth's cache and connect immediately (~1-2s faster than re-scanning).
@@ -131,6 +143,7 @@ static NSData *dataFromHexString(NSString *hex) {
     if (self.autoConnectPeripheralUUID && !self.didStartConnect &&
         [pid caseInsensitiveCompare:self.autoConnectPeripheralUUID] == NSOrderedSame) {
         self.didStartConnect = YES;
+        [central stopScan];
         emitJSON(@{
             @"source": @"macos_ble",
             @"event": @"ble_connecting",
@@ -138,6 +151,10 @@ static NSData *dataFromHexString(NSString *hex) {
         });
         [central connectPeripheral:peripheral options:nil];
     }
+
+    // In weave session mode, do not emit unrelated scan advertisements that would
+    // spam stdout and mask connect timeouts in relay-daemon.
+    if (self.enableWeaveSession) return;
 
     NSDictionary<CBUUID *, NSData *> *serviceData =
         advertisementData[CBAdvertisementDataServiceDataKey];
@@ -288,6 +305,8 @@ didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)characteristic
                 }
             }
         }
+        // Parent closed stdin (daemon exited or cancelled weave session) — exit cleanly.
+        exit(0);
     });
 }
 
