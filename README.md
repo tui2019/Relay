@@ -30,6 +30,11 @@ Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, 
   </table>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/finder-files.png" width="680" alt="Native macOS Finder FileProvider integration" /><br/>
+  <sub><b>Native Finder Integration (Read/Write FileProvider)</b></sub>
+</p>
+
 ## Features & Compatibility
 
 > **Android version requirement:** Most `DeviceLink` features (App Mirroring, Finder Files, Notification Sync, DND & Clipboard Sync) rely on Google's **Android 17+** `AmbientStreaming` / Cross-Device Services stack. BLE `SharedConnectivity` features (Instant Hotspot, Instant Wi-Fi, Battery) work on older Android versions with stock Google Play Services.
