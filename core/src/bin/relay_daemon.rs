@@ -1712,6 +1712,8 @@ async fn run_devicelink_session(
     let mut ka_seq: u32 = 1;
     let mut last_rx_at = tokio::time::Instant::now();
     let mut last_rx_wall = std::time::SystemTime::now();
+    let mut last_ble_battery_probe = std::time::Instant::now();
+    let ble_probe_in_flight = Arc::new(AtomicBool::new(false));
 
     let result: Result<(), String> = loop {
         tokio::select! {
@@ -1726,9 +1728,11 @@ async fn run_devicelink_session(
                 if last_rx_at.elapsed() > Duration::from_secs(12) || wall_elapsed > Duration::from_secs(16) {
                     break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
                 }
-                // Expire cached BLE battery percentage after 5 minutes without a fresh probe so
-                // the menu bar never displays a frozen percentage during long Wi-Fi LAN sessions.
-                {
+                // While on personal WPA2/WPA3 Wi-Fi, Android keeps BLE SharedConnectivity active
+                // alongside Wi-Fi LAN TCP (`TetherChimeraService.java:189-205`). Refresh battery %
+                // over idle BLE every 2 minutes (skipping during active AppCast streams) and expire
+                // cached values after 5 minutes if a refresh hasn't succeeded.
+                let should_probe_ble = {
                     let mut st = state.lock().await;
                     if st.battery_percent.is_some()
                         && st
@@ -1741,6 +1745,47 @@ async fn run_devicelink_session(
                         st.cell_provider = None;
                         st.emit_status();
                     }
+                    st.instant_hotspot_flag
+                        && !st.appcast_active
+                        && last_ble_battery_probe.elapsed() >= Duration::from_secs(120)
+                };
+                if should_probe_ble && !ble_probe_in_flight.swap(true, Ordering::Relaxed) {
+                    last_ble_battery_probe = std::time::Instant::now();
+                    let mb = mac_bridge.to_string();
+                    let pid = peripheral_id.to_string();
+                    let did = device_id.to_string();
+                    let dname = device_name.to_string();
+                    let st_bg = state.clone();
+                    let ble_bg = ble_lock.clone();
+                    let flag_bg = ble_probe_in_flight.clone();
+                    tokio::spawn(async move {
+                        if let Ok(_guard) = ble_bg.try_lock() {
+                            match run_tether_ble(&mb, &pid, &did, &dname, peer_key_seed, TetherMode::Probe).await {
+                                Ok(tr) => {
+                                    let mut st = st_bg.lock().await;
+                                    if tr.battery_percent.is_some() {
+                                        st.battery_percent = tr.battery_percent;
+                                        st.battery_updated_at = Some(std::time::Instant::now());
+                                    }
+                                    if tr.cell_provider.is_some() {
+                                        st.cell_provider = tr.cell_provider;
+                                    }
+                                    st.emit_status();
+                                }
+                                Err(_) => {
+                                    let mut st = st_bg.lock().await;
+                                    st.instant_hotspot_flag = false;
+                                    if st.battery_percent.is_some() {
+                                        st.battery_percent = None;
+                                        st.battery_updated_at = None;
+                                        st.cell_provider = None;
+                                        st.emit_status();
+                                    }
+                                }
+                            }
+                        }
+                        flag_bg.store(false, Ordering::Relaxed);
+                    });
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());

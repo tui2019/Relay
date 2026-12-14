@@ -39,7 +39,7 @@ Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, 
 
 > **Android version requirement:** Most `DeviceLink` features (App Mirroring, Finder Files, Notification Sync, DND & Clipboard Sync) rely on Google's **Android 17+** `AmbientStreaming` / Cross-Device Services stack. BLE `SharedConnectivity` features (Instant Hotspot, Instant Wi-Fi, Battery) work on older Android versions with stock Google Play Services.
 
-| Feature | Same Wi-Fi LAN¹ | Bluetooth LE only | Android | Status / Notes |
+| Feature | Same Wi-Fi LAN[^1] | Bluetooth LE only | Android | Status / Notes |
 |---|:---:|:---:|:---:|---|
 | **App Mirroring (AppCast)** | ✅ | ❌ | 17+ | H.264/HEVC video, Opus audio, touch/scroll/keyboard, resize, click-notification to open. Requires attestation keybox. |
 | **Notification Sync** | ✅ | ❌ | 17+ | Native macOS banners with Android app/sender icons, inline **Reply**, **Dismiss**, and click-to-stream in AppCast. |
@@ -48,13 +48,13 @@ Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, 
 | **Universal Clipboard** | ✅ | ❌ | 17+ | Bidirectional text sync (plus in-stream AppCast clipboard). Requires attestation keybox. |
 | **Instant Hotspot** | — | ✅ | 11+ | One-click start & remote stop over BLE anywhere. |
 | **Instant Wi-Fi Share** | — | ✅ | 11+ | One-click join when phone is on a shareable WPA2/WPA3 network. |
-| **Live Battery %** | —² | ✅ | 11+ | Shown in menu bar while phone advertises BLE `SharedConnectivity` (cellular or personal Wi-Fi). |
+| **Live Battery %** | ✅[^2] | ✅ | 11+ | Shown in menu bar while phone advertises BLE `SharedConnectivity` (cellular or personal WPA2/WPA3 Wi-Fi). |
 | **Task Handoff ("Continue on…")** | 🚧 | ❌ | 17+ | *Not implemented yet* (protocol advertised by phone; web/app handoff planned). |
 | **Quick Share (Nearby Share)** | 🚧 | 🚧 | 10+ | *Not implemented* — use Finder File Access for drag-and-drop with your own phone. |
 | **Cellular Phone Call Sync** | ❌ | ❌ | — | *Not supported by Google's `AmbientStreaming` protocol* (incoming call notifications still sync). |
 
-<sub>¹ *Why Wi-Fi LAN only for `DeviceLink`?* Google's GMS enforces a `WIFI_LAN`-only policy for `com.google.ambient.streaming` (rejecting Wi-Fi Direct / Hotspot upgrades even on genuine Android Desktop / Googlebook devices). Off-LAN, use **Instant Hotspot** over BLE.</sub><br/>
-<sub>² Battery % comes from BLE `SharedConnectivity` broadcasts, which Android also keeps active alongside personal Wi-Fi (so it still shows in the menu bar while connected on personal Wi-Fi LAN).</sub>
+[^1]: **Why Wi-Fi LAN only for `DeviceLink`?** Google's GMS enforces a `WIFI_LAN`-only policy for `com.google.ambient.streaming` (rejecting Wi-Fi Direct / Hotspot upgrades even on genuine Android Desktop / Googlebook devices). Off-LAN, use **Instant Hotspot** over BLE.
+[^2]: **Personal WPA2/WPA3 Wi-Fi only:** Battery % comes from BLE `SharedConnectivity` (`TetherChimeraService`), which Android keeps active alongside personal WPA2/WPA3 Wi-Fi (Relay refreshes it over idle BLE every 2 minutes), but disables on enterprise / 802.1X Wi-Fi networks.
 
 ---
 
