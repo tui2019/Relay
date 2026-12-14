@@ -4167,6 +4167,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 - (void)onRefreshStatus:(id)sender {
     (void)sender;
     [self sendDaemonCommand:@{@"cmd": @"probe_tether"}];
+    if (self.deviceLinkConnected && self.fileProviderActive) {
+        [self signalFileProviderRoot];
+    }
 }
 
 - (void)onReconnect:(id)sender {
@@ -4185,6 +4188,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 - (void)onOpenFinderFiles:(id)sender {
     (void)sender;
     if (self.fileProviderActive) {
+        if (self.deviceLinkConnected) {
+            [self signalFileProviderRoot];
+        }
         NSFileProviderManager *mgr = [NSFileProviderManager managerForDomain:self.fpDomain];
         [mgr getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier
                               completionHandler:^(NSURL * _Nullable userVisibleFile, NSError * _Nullable error) {

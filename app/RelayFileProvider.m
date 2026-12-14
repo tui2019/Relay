@@ -208,14 +208,37 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
     [task resume];
 }
 
+- (NSData *)currentBucketSyncAnchor {
+    if ([self.containerId isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier] ||
+        [self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
+        return [@"ws-v1" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    long long bucket = (long long)floor([[NSDate date] timeIntervalSince1970] / 5.0);
+    return [[NSString stringWithFormat:@"t-%lld", bucket] dataUsingEncoding:NSUTF8StringEncoding];
+}
+
 - (void)enumerateChangesForObserver:(id<NSFileProviderChangeObserver>)observer
                      fromSyncAnchor:(NSFileProviderSyncAnchor)syncAnchor {
-    [observer finishEnumeratingChangesUpToSyncAnchor:syncAnchor moreComing:NO];
+    if ([self.containerId isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier] ||
+        [self.containerId isEqualToString:NSFileProviderTrashContainerItemIdentifier]) {
+        [observer finishEnumeratingChangesUpToSyncAnchor:syncAnchor moreComing:NO];
+        return;
+    }
+    NSData *cur = [self currentBucketSyncAnchor];
+    if (syncAnchor != nil && [syncAnchor isEqualToData:cur]) {
+        [observer finishEnumeratingChangesUpToSyncAnchor:cur moreComing:NO];
+        return;
+    }
+    // QuickAccessService does not expose incremental delta journals; expiring the sync
+    // anchor causes fileproviderd to re-enumerate this container cleanly and diff added/deleted files.
+    NSError *expired = [NSError errorWithDomain:NSFileProviderErrorDomain
+                                           code:NSFileProviderErrorSyncAnchorExpired
+                                       userInfo:nil];
+    [observer finishEnumeratingWithError:expired];
 }
 
 - (void)currentSyncAnchorWithCompletionHandler:(void (^)(NSFileProviderSyncAnchor _Nullable))completionHandler {
-    NSData *anchor = [@"v2" dataUsingEncoding:NSUTF8StringEncoding];
-    completionHandler(anchor);
+    completionHandler([self currentBucketSyncAnchor]);
 }
 
 @end
