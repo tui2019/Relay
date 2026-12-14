@@ -51,19 +51,29 @@ jobs:
           file app/Relay.app/Contents/PlugIns/RelayFileProvider.appex/Contents/MacOS/RelayFileProvider
           codesign --verify --deep --strict app/Relay.app
 
-      - name: Package Relay.app
+      - name: Package Relay.app (.dmg and .zip)
         run: |
           ditto -c -k --sequesterRsrc --keepParent app/Relay.app Relay-macos-universal.zip
+          rm -rf dmg_stage Relay-macos-universal.dmg
+          mkdir -p dmg_stage
+          ditto app/Relay.app dmg_stage/Relay.app
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "Relay" -srcfolder dmg_stage -ov -format UDZO Relay-macos-universal.dmg
+          rm -rf dmg_stage
 
-      - name: Upload Relay.app artifact
+      - name: Upload Relay.app artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Relay-macos-universal
-          path: Relay-macos-universal.zip
+          path: |
+            Relay-macos-universal.dmg
+            Relay-macos-universal.zip
           retention-days: 30
 
       - name: Attach to GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: Relay-macos-universal.zip
+          files: |
+            Relay-macos-universal.dmg
+            Relay-macos-universal.zip

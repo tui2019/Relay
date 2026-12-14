@@ -19,6 +19,17 @@
 
 Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, `Nearby Connections`, `DeviceLink`, `AmbientStreaming` / `AppCast`, `CompanionTransportService`, and `SharedConnectivity`) directly from a lightweight Rust daemon and native AppKit menu bar app.
 
+<p align="center">
+  <table>
+    <tr>
+      <td align="center"><img src="docs/screenshots/apps-grid.png" width="210" alt="Relay app grid over Wi-Fi LAN" /><br/><sub><b>App Launcher (Wi-Fi LAN)</b></sub></td>
+      <td align="center"><img src="docs/screenshots/app-mirroring.png" width="205" alt="AppCast mirroring window" /><br/><sub><b>App Mirroring (AppCast)</b></sub></td>
+      <td align="center"><img src="docs/screenshots/ble-compact.png" width="210" alt="Compact Bluetooth LE popover" /><br/><sub><b>Bluetooth LE &amp; Hotspot</b></sub></td>
+      <td align="center"><img src="docs/screenshots/settings.png" width="210" alt="Relay settings popover" /><br/><sub><b>Settings &amp; Keybox</b></sub></td>
+    </tr>
+  </table>
+</p>
+
 ## Features & Compatibility
 
 > **Android version requirement:** Most `DeviceLink` features (App Mirroring, Finder Files, Notification Sync, DND & Clipboard Sync) rely on Google's **Android 17+** `AmbientStreaming` / Cross-Device Services stack. BLE `SharedConnectivity` features (Instant Hotspot, Instant Wi-Fi, Battery) work on older Android versions with stock Google Play Services.
@@ -52,8 +63,8 @@ Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, 
 
 ## Quick Start
 
-### Option 1: Prebuilt Universal `.app` (Apple Silicon + Intel)
-Download `Relay-macos-universal.zip` from the latest **Actions** workflow run or **Releases** page, unzip, and move `Relay.app` to `/Applications`.
+### Option 1: Prebuilt Universal `.dmg` (Apple Silicon + Intel)
+Download `Relay-macos-universal.dmg` (or `.zip`) from the latest **Actions** workflow run or **Releases** page, open the DMG, and drag **Relay.app** into **Applications**.
 
 ### Option 2: Build from Source
 
