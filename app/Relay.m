@@ -5,6 +5,7 @@
 #import <FileProvider/FileProvider.h>
 #import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ServiceManagement/ServiceManagement.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
@@ -100,6 +101,56 @@ static NSImage *roundedAppIconFromImage(NSImage *src, CGFloat size) {
     [src drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
     [out unlockFocus];
     return out;
+}
+
+static NSData *pngDataFromNotificationImage(NSImage *img, CGFloat targetSize, BOOL clipRounded) {
+    if (!img) return nil;
+    NSInteger px = (NSInteger)lrint(targetSize);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:px
+                      pixelsHigh:px
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                     bytesPerRow:0
+                    bitsPerPixel:0];
+    if (!rep) return nil;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    [NSGraphicsContext setCurrentContext:ctx];
+    ctx.imageInterpolation = NSImageInterpolationHigh;
+    NSRect rect = NSMakeRect(0, 0, px, px);
+    if (clipRounded) {
+        NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:px * 0.22 yRadius:px * 0.22];
+        [clip addClip];
+    }
+    [img drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [NSGraphicsContext restoreGraphicsState];
+    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static NSImage *badgedSmallGlyphImage(NSImage *glyph, NSString *pkg, CGFloat size) {
+    if (!glyph) return nil;
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(size, size)];
+    [img lockFocus];
+    [[NSGraphicsContext currentContext] setImageInterpolation:NSImageInterpolationHigh];
+    NSUInteger h = pkg.hash;
+    CGFloat hue = (CGFloat)(h % 360) / 360.0;
+    NSColor *topCol = [NSColor colorWithHue:hue saturation:0.62 brightness:0.86 alpha:1.0];
+    NSColor *botCol = [NSColor colorWithHue:fmod(hue + 0.04, 1.0) saturation:0.72 brightness:0.64 alpha:1.0];
+    NSRect rect = NSMakeRect(0, 0, size, size);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:size * 0.24 yRadius:size * 0.24];
+    NSGradient *grad = [[NSGradient alloc] initWithStartingColor:topCol endingColor:botCol];
+    [grad drawInBezierPath:path angle:-90.0];
+
+    CGFloat pad = size * 0.22;
+    NSRect inner = NSMakeRect(pad, pad, size - pad * 2.0, size - pad * 2.0);
+    [glyph drawInRect:inner fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [img unlockFocus];
+    return img;
 }
 
 // ---------------------------------------------------------------------------
@@ -941,6 +992,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 - (void)onTriggerAppcastSetup:(id)sender;
 - (void)onRefreshAppList:(id)sender;
 - (void)onStopAppcast:(id)sender;
+- (BOOL)isLaunchAtLoginEnabled;
+- (void)toggleLaunchAtLogin;
 - (void)onQuit:(id)sender;
 @end
 
@@ -1851,6 +1904,28 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         return btn;
     };
 
+    // 0. GENERAL (Launch at Login)
+    NSMutableArray<NSView *> *genRows = [NSMutableArray array];
+    {
+        BOOL launchOnLogin = [a isLaunchAtLoginEnabled];
+        RelayHoverButton *btn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        btn.cornerRadius = 6.0;
+        [btn configureIcon:launchOnLogin ? @"checkmark.circle.fill" : @"circle"
+                 iconColor:launchOnLogin ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor]
+                  iconSize:11.5
+                     title:@"Start at Login"
+                titleColor:[NSColor labelColor]
+                  fontSize:12.0
+                    weight:launchOnLogin ? NSFontWeightMedium : NSFontWeightRegular
+                  centered:NO];
+        btn.onClick = ^{
+            [weakSelf.app toggleLaunchAtLogin];
+            [weakSelf rebuildSettingsContent];
+        };
+        [genRows addObject:btn];
+    }
+    addSection(@"GENERAL", genRows);
+
     // 1. CONNECTION
     NSMutableArray<NSView *> *connRows = [NSMutableArray array];
     [connRows addObject:makeActionRow(@"arrow.clockwise", @"Refresh Status", NO, a.busyAction.length == 0, ^{
@@ -2423,6 +2498,63 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
     nw_path_monitor_start(monitor);
 }
 
+- (NSString *)launchAgentPlistPath {
+    NSString *home = NSHomeDirectory();
+    return [home stringByAppendingPathComponent:@"Library/LaunchAgents/com.relay.mac.plist"];
+}
+
+- (BOOL)isLaunchAtLoginEnabled {
+    if ([[NSFileManager defaultManager] fileExistsAtPath:[self launchAgentPlistPath]]) {
+        return YES;
+    }
+    if (@available(macOS 13.0, *)) {
+        SMAppServiceStatus st = [SMAppService mainAppService].status;
+        return (st == SMAppServiceStatusEnabled || st == SMAppServiceStatusRequiresApproval);
+    }
+    return NO;
+}
+
+- (void)toggleLaunchAtLogin {
+    BOOL enable = ![self isLaunchAtLoginEnabled];
+    NSString *plistPath = [self launchAgentPlistPath];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    if (enable) {
+        BOOL registeredWithSM = NO;
+        if (@available(macOS 13.0, *)) {
+            NSError *err = nil;
+            SMAppService *svc = [SMAppService mainAppService];
+            if ([svc registerAndReturnError:&err]) {
+                SMAppServiceStatus st = svc.status;
+                if (st == SMAppServiceStatusEnabled || st == SMAppServiceStatusRequiresApproval) {
+                    registeredWithSM = YES;
+                }
+            }
+        }
+        if (registeredWithSM) {
+            [fm removeItemAtPath:plistPath error:nil];
+        } else {
+            // Fallback for ad-hoc signed builds: standard user LaunchAgent
+            NSString *dir = [plistPath stringByDeletingLastPathComponent];
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+            NSDictionary *plist = @{
+                @"Label": @"com.relay.mac",
+                @"ProgramArguments": @[@"/usr/bin/open", bundlePath],
+                @"RunAtLoad": @YES,
+                @"LimitLoadToSessionType": @"Aqua"
+            };
+            [plist writeToFile:plistPath atomically:YES];
+        }
+    } else {
+        if (@available(macOS 13.0, *)) {
+            NSError *err = nil;
+            [[SMAppService mainAppService] unregisterAndReturnError:&err];
+        }
+        [fm removeItemAtPath:plistPath error:nil];
+    }
+}
+
 - (void)onSystemWillSleep:(NSNotification *)note {
     (void)note;
     if (self.appcastActive || self.appcastWindow != nil) {
@@ -2749,11 +2881,87 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     completionHandler();
 }
 
+- (nullable UNNotificationAttachment *)notificationAttachmentForPackage:(NSString *)pkg
+                                                                appName:(NSString *)appName
+                                                          largeIconPath:(nullable NSString *)largeIconPath
+                                                          smallIconPath:(nullable NSString *)smallIconPath
+                                                           stagedPathOut:(NSString * _Nullable * _Nullable)stagedPathOut {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSImage *sourceImg = nil;
+    BOOL clipRounded = YES;
+
+    // 1. Prefer Android notification's rich large icon (sender avatar / thumbnail) if provided.
+    if (largeIconPath.length > 0 && [fm fileExistsAtPath:largeIconPath]) {
+        sourceImg = [[NSImage alloc] initWithContentsOfFile:largeIconPath];
+    }
+
+    // 2. Otherwise use the full-color cached Android app launcher icon (from AppCast icon cache).
+    NSString *appIconPath = pkg.length > 0 ? cachedIconPathForPackage(pkg) : nil;
+    BOOL appIconCached = (appIconPath.length > 0 && [fm fileExistsAtPath:appIconPath]);
+    if (!sourceImg && appIconCached) {
+        sourceImg = [[NSImage alloc] initWithContentsOfFile:appIconPath];
+    }
+
+    // Request the full-color app icon in the background if we don't have it cached yet.
+    if (pkg.length > 0 && !appIconCached && self.appcastAvailable) {
+        [self sendDaemonCommand:@{@"cmd": @"fetch_icons", @"packages": @[pkg]}];
+    }
+
+    // 3. Fallback to Android's monochrome small notification icon badged on a colored squircle.
+    if (!sourceImg && smallIconPath.length > 0 && [fm fileExistsAtPath:smallIconPath]) {
+        NSImage *glyph = [[NSImage alloc] initWithContentsOfFile:smallIconPath];
+        if (glyph) {
+            sourceImg = badgedSmallGlyphImage(glyph, pkg.length > 0 ? pkg : appName, 128.0);
+            clipRounded = NO;
+        }
+    }
+
+    // 4. Final deterministic squircle initial fallback so phone notifications always have a clean icon.
+    if (!sourceImg && (pkg.length > 0 || appName.length > 0)) {
+        sourceImg = fallbackAppIconForPackage(pkg.length > 0 ? pkg : appName,
+                                              appName.length > 0 ? appName : pkg,
+                                              128.0);
+        clipRounded = NO;
+    }
+
+    if (!sourceImg) return nil;
+    NSData *png = pngDataFromNotificationImage(sourceImg, 128.0, clipRounded);
+    if (png.length == 0) return nil;
+
+    NSString *cachesDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *stageDir = [[cachesDir stringByAppendingPathComponent:@"Relay"]
+                          stringByAppendingPathComponent:@"notif_attachments"];
+    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    // UNUserNotificationCenter moves attachment files into its own container, so always write a unique copy.
+    NSString *uniquePath = [stageDir stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"%@.png", [[NSUUID UUID] UUIDString]]];
+    if (![png writeToFile:uniquePath atomically:YES]) {
+        return nil;
+    }
+    NSError *attErr = nil;
+    UNNotificationAttachment *att = [UNNotificationAttachment attachmentWithIdentifier:[[NSUUID UUID] UUIDString]
+                                                                                   URL:[NSURL fileURLWithPath:uniquePath]
+                                                                               options:nil
+                                                                                 error:&attErr];
+    if (!att) {
+        [fm removeItemAtPath:uniquePath error:nil];
+        return nil;
+    }
+    if (stagedPathOut) {
+        *stagedPathOut = uniquePath;
+    }
+    return att;
+}
+
 - (void)postNativeNotification:(NSDictionary *)ev {
     NSString *key = ev[@"key"] ?: @"";
+    NSString *pkg = [ev[@"package_name"] isKindOfClass:[NSString class]] ? ev[@"package_name"] : @"";
     NSString *appName = ev[@"app_name"] ?: self.deviceName;
     NSString *title = ev[@"title"] ?: @"";
     NSString *text = ev[@"text"] ?: @"";
+    NSString *largeIconPath = [ev[@"large_icon_path"] isKindOfClass:[NSString class]] ? ev[@"large_icon_path"] : nil;
+    NSString *smallIconPath = [ev[@"small_icon_path"] isKindOfClass:[NSString class]] ? ev[@"small_icon_path"] : nil;
     BOOL canReply = [ev[@"can_reply"] boolValue];
     NSNumber *replyIdx = ev[@"reply_action_index"] ?: @(0);
     BOOL isInitial = [ev[@"is_initial"] boolValue];
@@ -2781,12 +2989,27 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         @"is_initial": @(isInitial)
     };
 
+    NSString *stagedPath = nil;
+    UNNotificationAttachment *att = [self notificationAttachmentForPackage:pkg
+                                                                   appName:appName
+                                                             largeIconPath:largeIconPath
+                                                             smallIconPath:smallIconPath
+                                                              stagedPathOut:&stagedPath];
+    if (att) {
+        content.attachments = @[att];
+    }
+
     NSString *reqId = key.length > 0 ? [NSString stringWithFormat:@"relay-%lu", (unsigned long)key.hash] : [[NSUUID UUID] UUIDString];
     if (key.length > 0) {
         self.notifIdToKey[key] = reqId;
     }
     UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:reqId content:content trigger:nil];
-    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:nil];
+    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:^(NSError * _Nullable err) {
+        (void)err;
+        if (stagedPath.length > 0) {
+            [[NSFileManager defaultManager] removeItemAtPath:stagedPath error:nil];
+        }
+    }];
 }
 
 - (void)postLocalBanner:(NSString *)title body:(NSString *)body {
@@ -4211,7 +4434,13 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             if (!ok && [action isEqualToString:@"start_appcast"] && !self.appcastFirstFrameReceived) {
                 [self closeAppCastWindowAndStopDaemon:NO];
             }
-            [self postLocalBanner:(ok ? self.deviceName : @"Relay Error") body:msg];
+            BOOL isAppAction = ([action isEqualToString:@"google_login"] ||
+                                [action isEqualToString:@"google_sign_out"] ||
+                                [action isEqualToString:@"sync_credentials"] ||
+                                [action isEqualToString:@"import_keybox"] ||
+                                [action isEqualToString:@"clear_keybox"]);
+            NSString *bannerTitle = ok ? (isAppAction ? @"Relay" : self.deviceName) : @"Relay Error";
+            [self postLocalBanner:bannerTitle body:msg];
         } else if ([etype isEqualToString:@"log"]) {
             NSLog(@"[relay-daemon] %@", ev[@"message"]);
         }

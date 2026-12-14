@@ -90,6 +90,27 @@ static NSData *dataFromHexString(NSString *hex) {
     });
     if (central.state != CBManagerStatePoweredOn) return;
 
+    // Fast-path connect: if we already know the peripheral UUID from our scan, retrieve it
+    // directly from CoreBluetooth's cache and connect immediately (~1-2s faster than re-scanning).
+    if (self.autoConnectPeripheralUUID.length > 0 && !self.didStartConnect) {
+        NSUUID *targetUUID = [[NSUUID alloc] initWithUUIDString:self.autoConnectPeripheralUUID];
+        if (targetUUID) {
+            NSArray<CBPeripheral *> *cached = [central retrievePeripheralsWithIdentifiers:@[targetUUID]];
+            if (cached.count > 0) {
+                CBPeripheral *p = cached.firstObject;
+                self.peripherals[p.identifier] = p;
+                self.didStartConnect = YES;
+                emitJSON(@{
+                    @"source": @"macos_ble",
+                    @"event": @"ble_connecting",
+                    @"peripheral_id": p.identifier.UUIDString
+                });
+                [central connectPeripheral:p options:nil];
+                return;
+            }
+        }
+    }
+
     NSArray<CBUUID *> *filter = self.scanAllServices ? nil : @[self.presenceUUID, self.connectionsUUID];
     [central scanForPeripheralsWithServices:filter
                                     options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];

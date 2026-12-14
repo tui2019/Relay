@@ -51,6 +51,7 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   -framework FileProvider \
   -framework Network \
   -framework QuartzCore \
+  -framework ServiceManagement \
   -framework UniformTypeIdentifiers \
   -framework UserNotifications \
   -framework VideoToolbox \
@@ -70,6 +71,22 @@ clang -O2 -fobjc-arc -fapplication-extension -Wall -Wextra \
 
 cp "$DAEMON_BIN" "$APP_DIR/Contents/Resources/relay-daemon"
 cp "$ROOT_DIR/bridge/RelayBridge" "$APP_DIR/Contents/Resources/RelayBridge"
+
+ICON_PLIST_ENTRY=""
+if [ -f "$SCRIPT_DIR/icons/AppIcon.png" ]; then
+  ICONSET_DIR="$SCRIPT_DIR/icons/AppIcon.iconset"
+  rm -rf "$ICONSET_DIR"
+  mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$SCRIPT_DIR/icons/AppIcon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$SCRIPT_DIR/icons/AppIcon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+  rm -rf "$ICONSET_DIR"
+  ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>"
+fi
 
 cat > "$APPEX_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -130,7 +147,7 @@ cat > "$SCRIPT_DIR/RelayFileProvider.entitlements" <<'ENT'
 </plist>
 ENT
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -139,6 +156,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>Relay</string>
+${ICON_PLIST_ENTRY}
     <key>CFBundleIdentifier</key>
     <string>com.relay.mac</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -168,5 +186,6 @@ PLIST
 echo "5/5 Signing FileProvider extension and Relay.app..."
 codesign --force --sign - --entitlements "$SCRIPT_DIR/RelayFileProvider.entitlements" "$APPEX_DIR"
 codesign --force --sign - "$APP_DIR"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built $APP_DIR successfully!"

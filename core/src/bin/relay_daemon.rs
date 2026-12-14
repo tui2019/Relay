@@ -215,6 +215,8 @@ enum DaemonEvent {
         can_reply: bool,
         reply_action_index: i32,
         is_initial: bool,
+        large_icon_path: Option<String>,
+        small_icon_path: Option<String>,
     },
     NotificationRemoved {
         keys: Vec<String>,
@@ -1595,7 +1597,7 @@ async fn run_devicelink_session(
                                 ))
                                 .await;
                             let _ = tokio::time::timeout(
-                                Duration::from_millis(1200),
+                                Duration::from_millis(150),
                                 conn.recv_ble_frame(),
                             )
                             .await;
@@ -2619,6 +2621,39 @@ async fn run_devicelink_session(
     result
 }
 
+fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn save_notification_icon(bytes: Option<&[u8]>, prefix: &str) -> Option<String> {
+    let data = bytes?;
+    let ext = detect_image_ext(data)?;
+    // Content-addressed FNV-1a 64-bit hash so repeated notifications reuse the same file.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let dir = default_data_dir().join("notif_icons");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(format!("{prefix}_{hash:016x}.{ext}"));
+    if !path.exists() {
+        let _ = fs::write(&path, data);
+    }
+    Some(path.to_string_lossy().to_string())
+}
+
 fn emit_notifications(
     notifications: Vec<relay_core::notifications::SyncedNotification>,
     is_initial: bool,
@@ -2676,6 +2711,8 @@ fn emit_notifications(
         if title.is_empty() && text.is_empty() {
             continue;
         }
+        let large_icon_path = save_notification_icon(n.large_icon_png.as_deref(), "large");
+        let small_icon_path = save_notification_icon(n.small_icon_png.as_deref(), "small");
         emit_json(&DaemonEvent::NotificationPosted {
             key: n.key.unwrap_or_default(),
             package_name: n.package_name.unwrap_or_default(),
@@ -2685,6 +2722,8 @@ fn emit_notifications(
             can_reply,
             reply_action_index: 0,
             is_initial,
+            large_icon_path,
+            small_icon_path,
         });
     }
 }
