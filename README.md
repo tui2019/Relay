@@ -70,7 +70,7 @@ Relay speaks Google's stock Cross-Device Services protocols (`Nearby Presence`, 
 ## Quick Start
 
 ### Option 1: Prebuilt Universal `.dmg` (Apple Silicon + Intel)
-Download `Relay-macos-universal.dmg` (or `.zip`) from the latest **Actions** workflow run or **Releases** page, open the DMG, and drag **Relay.app** into **Applications**.
+Download `Relay-macos-universal.dmg` from the latest **Actions** workflow run or **Releases** page, open the DMG, and drag **Relay.app** into **Applications**.
 
 ### Option 2: Build from Source
 
