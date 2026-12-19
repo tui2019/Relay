@@ -15,12 +15,21 @@
 //!
 //! Security: raw tokens and key_seeds are NEVER logged; local session files are stored `0600`.
 
-use crate::presence::SharedCredential;
+use crate::presence::{
+    derive_hmac_key_from_authenticity_key, DeviceIdentityMetadataProto, SharedCredential,
+};
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
 use base64::Engine;
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use prost::Message;
 use rand::RngCore;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,6 +51,12 @@ pub struct GoogleAccountSession {
     pub dusi: Option<String>,
     #[serde(default)]
     pub last_sync_unix_secs: Option<u64>,
+    /// Persisted local Nearby Presence v3 `SharedCredentialProto` entries (protobuf wire bytes,
+    /// base64-encoded) uploaded in `UploadNearbyDevice` so remote Android phones running GMS 26.50+
+    /// see a non-empty peer credential set instead of marking the account "solo" and suppressing
+    /// private `0xFCF1` broadcasts.
+    #[serde(default)]
+    pub local_shared_credentials_b64: Vec<String>,
 }
 
 /// Summary of one device in the user's Cross-Device Services group (`ListMyDevices`).
@@ -136,10 +151,26 @@ struct SharedCredentialProto {
     encrypted_metadata_bytes_v0: Vec<u8>,
     #[prost(bytes = "vec", tag = "6")]
     metadata_encryption_key_tag_v0: Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    authenticity_public_key: Vec<u8>,
     #[prost(int32, tag = "9")]
     identity_type: i32,
+    #[prost(bytes = "vec", tag = "12")]
+    encrypted_metadata_bytes_v1: Vec<u8>,
+    #[prost(bytes = "vec", tag = "13")]
+    metadata_encryption_key_tag_v1_mic_short: Vec<u8>,
+    #[prost(string, tag = "15")]
+    key_algorithm: String,
+    #[prost(bytes = "vec", tag = "16")]
+    metadata_encryption_key_tag_v1_mic_ext: Vec<u8>,
+    #[prost(bytes = "vec", tag = "17")]
+    metadata_encryption_key_tag_v1_sig: Vec<u8>,
+    #[prost(int64, tag = "18")]
+    version: i64,
+    #[prost(bytes = "vec", tag = "19")]
+    encrypted_metadata_bytes_v0_rust: Vec<u8>,
     #[prost(string, tag = "20")]
-    version: String,
+    provider_name: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -309,6 +340,7 @@ pub async fn exchange_oauth_token(
         aas_token,
         dusi: None,
         last_sync_unix_secs: None,
+        local_shared_credentials_b64: Vec::new(),
     })
 }
 
@@ -482,18 +514,26 @@ pub async fn sync_nearby_presence(
     let dusi = dusi_resp.dusi;
     acct.dusi = Some(dusi.clone());
 
-    // 2. UploadNearbyDevice — cleanly register/update this Mac as a Googlebook-class laptop
+    // 2. Ensure this Mac has 6 rolling 5-day Nearby Presence v3 SharedCredentials (covering 30 days)
+    //    and upload them via `UploadNearbyDevice`.
+    //    CRITICAL (GMS 26.50+ `esfd.java` / `ermo.java:707-793`): Android phones call
+    //    `ListSharedCredentials(phone_dusi)` and mark the account "solo" (blocking ALL private
+    //    `0xFCF1` BLE broadcasts!) whenever Google returns 0 remote peer credentials. Uploading
+    //    valid Mac credentials also triggers a Google Chime push that immediately wakes up the
+    //    phone to exit solo mode and resume private `0xFCF1` advertising.
     let clean_name = if local_display_name.trim().is_empty() {
         "Mac".to_string()
     } else {
         local_display_name.trim().to_string()
     };
+    let now_ms = unix_now_millis();
+    let local_creds = ensure_local_shared_credentials(acct, &clean_name, now_ms);
     let upload_req = UploadNearbyDeviceRequest {
         data: Some(NearbyDeviceUploadData {
             device: Some(NearbyDeviceProto {
                 dusi: dusi.clone(),
                 display_name: clean_name,
-                last_active_timestamp: unix_now_millis(),
+                last_active_timestamp: now_ms,
                 status: 2, // DEVICE_STATUS_OPTED_IN
                 device_type: Some(DeviceTypeProto {
                     form_factor: 2, // COMPUTER (laptop icon)
@@ -502,11 +542,15 @@ pub async fn sync_nearby_presence(
                 extra_flag: 0,
                 capabilities: Vec::new(),
             }),
-            credentials: Vec::new(),
+            credentials: local_creds,
         }),
     };
-    // Best-effort: if UploadNearbyDevice fails transiently, still proceed to fetch credentials
-    let _ = grpc_unary::<_, EmptyProto>(&client, "UploadNearbyDevice", &upload_req, &bearer).await;
+    // Best-effort: if UploadNearbyDevice fails transiently, log and still proceed to fetch credentials
+    if let Err(e) =
+        grpc_unary::<_, EmptyProto>(&client, "UploadNearbyDevice", &upload_req, &bearer).await
+    {
+        eprintln!("UploadNearbyDevice warning: {e}");
+    }
 
     // 3. ListMyDevices
     let devices_resp: ListMyDevicesResponse =
@@ -611,9 +655,165 @@ pub async fn sync_nearby_presence(
     })
 }
 
+/// Number of consecutive 5-day local credentials to maintain (matches GMS `ermo.f()`).
+const LOCAL_CREDENTIAL_COUNT: usize = 6;
+/// Validity duration of each local credential window (5 days, matching GMS `TidepoolIdentityProvider`).
+const LOCAL_CREDENTIAL_WINDOW_MS: i64 = 5 * 24 * 60 * 60 * 1000;
+/// Grace buffer so the first credential is active immediately even with slight clock skew.
+const LOCAL_CREDENTIAL_START_BUFFER_MS: i64 = 30 * 60 * 1000;
+
+fn derive_tag_with_label(key_seed: &[u8; 32], label: &[u8], mek: &[u8]) -> Vec<u8> {
+    let mut hmac_key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(b"Google Nearby"), key_seed)
+        .expand(label, &mut hmac_key)
+        .expect("32 bytes is valid HKDF-SHA256 length");
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(&hmac_key).expect("HMAC accepts any key length");
+    mac.update(mek);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn encrypt_metadata_aes_gcm(meta_bytes: &[u8], mek: &[u8], key_seed: &[u8; 32]) -> Vec<u8> {
+    let zero_salt = [0u8; 32];
+    let mut aes_key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(&zero_salt), mek)
+        .expand(&[], &mut aes_key)
+        .expect("32 bytes is valid HKDF-SHA256 length");
+    let mut iv = [0u8; 12];
+    Hkdf::<Sha256>::new(Some(&zero_salt), key_seed)
+        .expand(&[], &mut iv)
+        .expect("12 bytes is valid HKDF-SHA256 length");
+    Aes256Gcm::new_from_slice(&aes_key)
+        .expect("32-byte AES-256 key")
+        .encrypt(Nonce::from_slice(&iv), meta_bytes)
+        .expect("AES-256-GCM encryption cannot fail")
+}
+
+/// Generate one wire-exact Nearby Presence v3 `SharedCredentialProto` (matching GMS `dsvw.p`/`r`
+/// and `erms.r`) for this Mac to upload in `UploadNearbyDevice`.
+fn generate_local_shared_credential(
+    display_name: &str,
+    start_time_millis: i64,
+    end_time_millis: i64,
+) -> SharedCredentialProto {
+    let mut rng = rand::thread_rng();
+    let mut key_seed = [0u8; 32];
+    let mut mek_v0 = [0u8; 14];
+    let mut mek_v1 = [0u8; 16];
+    let mut pub_key = [0u8; 32];
+    rng.fill_bytes(&mut key_seed);
+    rng.fill_bytes(&mut mek_v0);
+    rng.fill_bytes(&mut mek_v1);
+    rng.fill_bytes(&mut pub_key);
+
+    // GMS `dsvx.a(dsvx.h(key_seed))`: positive 63-bit ID from first 8 big-endian bytes of SHA-256(key_seed).
+    let digest = Sha256::digest(key_seed);
+    let raw_id = i64::from_be_bytes(digest[..8].try_into().unwrap());
+    let id = if raw_id == i64::MIN {
+        i64::MAX
+    } else {
+        raw_id.abs()
+    };
+
+    let meta_bytes = DeviceIdentityMetadataProto {
+        device_type: 4, // DEVICE_TYPE_LAPTOP
+        device_name: display_name.to_string(),
+        field3_raw: Vec::new(),
+        device_model_name: "Mac".to_string(),
+    }
+    .encode_to_vec();
+
+    let encrypted_metadata_bytes_v0 = encrypt_metadata_aes_gcm(&meta_bytes, &mek_v0, &key_seed);
+    let encrypted_metadata_bytes_v1 = encrypt_metadata_aes_gcm(&meta_bytes, &mek_v1, &key_seed);
+
+    let v0_hmac_key = derive_hmac_key_from_authenticity_key(&key_seed);
+    type HmacSha256 = Hmac<Sha256>;
+    let mut v0_mac =
+        <HmacSha256 as Mac>::new_from_slice(&v0_hmac_key).expect("HMAC accepts any key length");
+    v0_mac.update(&mek_v0);
+    let metadata_encryption_key_tag_v0 = v0_mac.finalize().into_bytes().to_vec();
+
+    let metadata_encryption_key_tag_v1_mic_short = derive_tag_with_label(
+        &key_seed,
+        b"MIC Section short salt identity token HMAC key",
+        &mek_v1,
+    );
+    let metadata_encryption_key_tag_v1_mic_ext = derive_tag_with_label(
+        &key_seed,
+        b"MIC Section extended salt identity token HMAC key",
+        &mek_v1,
+    );
+    let metadata_encryption_key_tag_v1_sig = derive_tag_with_label(
+        &key_seed,
+        b"Signature Section identity token HMAC key",
+        &mek_v1,
+    );
+
+    SharedCredentialProto {
+        id,
+        key_seed: key_seed.to_vec(),
+        start_time_millis,
+        end_time_millis,
+        encrypted_metadata_bytes_v0: encrypted_metadata_bytes_v0.clone(),
+        metadata_encryption_key_tag_v0,
+        authenticity_public_key: pub_key.to_vec(),
+        identity_type: 1, // IDENTITY_TYPE_PRIVATE_GROUP
+        encrypted_metadata_bytes_v1,
+        metadata_encryption_key_tag_v1_mic_short,
+        key_algorithm: "Ed25519".to_string(),
+        metadata_encryption_key_tag_v1_mic_ext,
+        metadata_encryption_key_tag_v1_sig,
+        version: 3,
+        encrypted_metadata_bytes_v0_rust: encrypted_metadata_bytes_v0,
+        provider_name: String::new(),
+    }
+}
+
+/// Keep 6 rolling, non-expired 5-day `SharedCredentialProto` entries persisted on `acct`.
+fn ensure_local_shared_credentials(
+    acct: &mut GoogleAccountSession,
+    display_name: &str,
+    now_ms: i64,
+) -> Vec<SharedCredentialProto> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut creds: Vec<SharedCredentialProto> = acct
+        .local_shared_credentials_b64
+        .iter()
+        .filter_map(|s| b64.decode(s.trim()).ok())
+        .filter_map(|raw| SharedCredentialProto::decode(raw.as_slice()).ok())
+        .filter(|c| {
+            c.end_time_millis > now_ms + LOCAL_CREDENTIAL_START_BUFFER_MS
+                && c.key_seed.len() == 32
+                && c.metadata_encryption_key_tag_v0.len() == 32
+        })
+        .collect();
+    creds.sort_by_key(|c| c.start_time_millis);
+
+    let mut next_start = creds
+        .last()
+        .map(|c| c.end_time_millis)
+        .unwrap_or(now_ms - LOCAL_CREDENTIAL_START_BUFFER_MS);
+    while creds.len() < LOCAL_CREDENTIAL_COUNT {
+        let end = next_start + LOCAL_CREDENTIAL_WINDOW_MS;
+        creds.push(generate_local_shared_credential(display_name, next_start, end));
+        next_start = end;
+    }
+    if creds.len() > LOCAL_CREDENTIAL_COUNT {
+        creds.truncate(LOCAL_CREDENTIAL_COUNT);
+    }
+
+    acct.local_shared_credentials_b64 = creds
+        .iter()
+        .map(|c| b64.encode(c.encode_to_vec()))
+        .collect();
+    creds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presence::decrypt_v0_metadata;
 
     #[test]
     fn grpc_frame_roundtrip() {
@@ -632,5 +832,60 @@ mod tests {
         let kv = parse_auth_kv(sample);
         assert_eq!(kv.get("Email").map(String::as_str), Some("user@example.com"));
         assert_eq!(kv.get("Token").map(String::as_str), Some("aas_et/test123"));
+    }
+
+    #[test]
+    fn local_shared_credentials_generate_persist_and_rotate() {
+        let mut acct = GoogleAccountSession {
+            email: "test@example.com".into(),
+            android_id: "0123456789abcdef".into(),
+            aas_token: "dummy".into(),
+            dusi: None,
+            last_sync_unix_secs: None,
+            local_shared_credentials_b64: Vec::new(),
+        };
+        let now_ms = 1_797_720_000_000i64;
+        let creds = ensure_local_shared_credentials(&mut acct, "Test MacBook", now_ms);
+        assert_eq!(creds.len(), LOCAL_CREDENTIAL_COUNT);
+        assert_eq!(acct.local_shared_credentials_b64.len(), LOCAL_CREDENTIAL_COUNT);
+        assert!(creds[0].start_time_millis <= now_ms && creds[0].end_time_millis > now_ms);
+        assert_eq!(creds[0].identity_type, 1);
+        assert_eq!(creds[0].version, 3);
+        assert_eq!(creds[0].key_algorithm, "Ed25519");
+        assert_eq!(creds[0].key_seed.len(), 32);
+        assert_eq!(creds[0].metadata_encryption_key_tag_v0.len(), 32);
+        assert_eq!(creds[0].metadata_encryption_key_tag_v1_mic_short.len(), 32);
+        assert_eq!(creds[0].metadata_encryption_key_tag_v1_mic_ext.len(), 32);
+        assert_eq!(creds[0].metadata_encryption_key_tag_v1_sig.len(), 32);
+        assert!(!creds[0].encrypted_metadata_bytes_v0.is_empty());
+
+        // Calling again within the window reuses the exact same 6 credentials
+        let creds_again = ensure_local_shared_credentials(&mut acct, "Test MacBook", now_ms + 60_000);
+        assert_eq!(creds_again, creds);
+
+        // Advancing 6 days drops the first expired slot and generates a fresh 6th slot
+        let creds_rotated = ensure_local_shared_credentials(
+            &mut acct,
+            "Test MacBook",
+            now_ms + 6 * 24 * 60 * 60 * 1000,
+        );
+        assert_eq!(creds_rotated.len(), LOCAL_CREDENTIAL_COUNT);
+        assert_eq!(creds_rotated[0].id, creds[1].id);
+        assert_ne!(creds_rotated[5].id, creds[5].id);
+
+        // Verify metadata encryption roundtrip using presence::decrypt_v0_metadata
+        let ks: [u8; 32] = [0x5Au8; 32];
+        let mek = [0x33u8; 14];
+        let meta = DeviceIdentityMetadataProto {
+            device_type: 4,
+            device_name: "Test MacBook".into(),
+            field3_raw: Vec::new(),
+            device_model_name: "Mac".into(),
+        }
+        .encode_to_vec();
+        let enc = encrypt_metadata_aes_gcm(&meta, &mek, &ks);
+        let dec = decrypt_v0_metadata(&enc, &mek, &ks).expect("metadata decrypt");
+        assert_eq!(dec.device_type, 4);
+        assert_eq!(dec.device_name, "Test MacBook");
     }
 }
