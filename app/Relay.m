@@ -2276,8 +2276,10 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 // RelayOpusAudioPlayer (Native AudioToolbox Opus -> 48kHz Stereo AudioQueue)
 // ---------------------------------------------------------------------------
 
-static const int kOpusAudioPoolSize = 12;
-static const UInt32 kOpusMaxFramesPerPacket = 5760; // 120ms @ 48kHz
+enum {
+    kOpusAudioPoolSize = 12,
+    kOpusMaxFramesPerPacket = 5760, // 120ms @ 48kHz
+};
 
 typedef struct {
     const void *bytes;
