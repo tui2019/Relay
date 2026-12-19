@@ -1281,6 +1281,11 @@ mod tests {
             tbs_body.extend_from_slice(&validity);
             tbs_body.extend_from_slice(&cn);
             tbs_body.extend_from_slice(&spki);
+            // [3] EXPLICIT SEQUENCE { Extension(BasicConstraints 2.5.29.19, CA:TRUE) }
+            tbs_body.extend_from_slice(&[
+                0xa3, 0x10, 0x30, 0x0e, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x05,
+                0x30, 0x03, 0x01, 0x01, 0xff,
+            ]);
             let tbs = der_seq(&tbs_body);
 
             let sig: p256::ecdsa::Signature = signing.sign(&tbs);

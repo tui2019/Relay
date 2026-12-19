@@ -17,6 +17,7 @@ use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::signature::SignatureEncoding as RsaSignatureEncoding;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -161,6 +162,27 @@ impl Keybox {
         false
     }
 
+    /// Seconds remaining until the earliest certificate in the chain expires (negative if expired).
+    pub fn seconds_until_expiry(&self) -> Option<i64> {
+        let na = self.summary.not_after_unix?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Some(na - now)
+    }
+
+    /// Lowercase hex serial numbers (leading zeros stripped) for every certificate in the chain,
+    /// matching Google's `android.googleapis.com/attestation/status` CRL map key format.
+    pub fn chain_serials_hex(&self) -> Vec<String> {
+        self.chain_der
+            .iter()
+            .filter_map(|der| extract_x509_serial_hex(der).ok())
+            .map(|s| normalize_serial_hex(&s))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
     /// Parse a standard Android `<AndroidAttestation>` XML keybox.
     ///
     /// Supports both ECDSA (P-256 / P-384) and RSA keys, PKCS#8 / SEC1 / PKCS#1 PEM formats,
@@ -220,6 +242,21 @@ impl Keybox {
             }
             if let Some(e) = parse_failed {
                 last_err = Some(e);
+                continue;
+            }
+            if let Some(i) = chain_der.iter().position(|der| !x509_is_ca(der)) {
+                last_err = Some(AttestationError::InvalidCert(format!(
+                    "keybox cert[{i}] is not a CA (BasicConstraints CA:TRUE missing)"
+                )));
+                continue;
+            }
+            if let Some(i) = chain_der
+                .iter()
+                .position(|der| x509_has_key_attestation_extension(der))
+            {
+                last_err = Some(AttestationError::InvalidCert(format!(
+                    "keybox cert[{i}] contains Android KeyDescription extension (only the minted leaf may)"
+                )));
                 continue;
             }
 
@@ -723,6 +760,81 @@ fn parse_tbs_elements(cert_der: &[u8]) -> Result<Vec<DerTlv<'_>>, AttestationErr
     Ok(elems)
 }
 
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13]; // 2.5.29.19
+const OID_KEY_ATTESTATION: &[u8] = &[
+    0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x01, 0x11,
+]; // 1.3.6.1.4.1.11129.2.1.17
+
+/// Extract `(extnID_oid_value, extnValue_octet_string_value)` for every extension in an X.509 v3 cert.
+fn extract_x509_extensions(cert_der: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, AttestationError> {
+    let elems = parse_tbs_elements(cert_der)?;
+    let Some(exts) = elems.iter().find(|e| e.tag == 0xA3) else {
+        return Ok(Vec::new());
+    };
+    let (seq, _) = read_der_tlv(exts.value)?;
+    if seq.tag != 0x30 {
+        return Err(AttestationError::InvalidCert(
+            "extensions wrapper is not SEQUENCE".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut rest = seq.value;
+    while !rest.is_empty() {
+        let (ext, next) = read_der_tlv(rest)?;
+        rest = next;
+        if ext.tag != 0x30 {
+            continue;
+        }
+        let (oid, after_oid) = read_der_tlv(ext.value)?;
+        if oid.tag != 0x06 {
+            continue;
+        }
+        let (mut value, after_value) = read_der_tlv(after_oid)?;
+        if value.tag == 0x01 {
+            // Optional critical BOOLEAN
+            (value, _) = read_der_tlv(after_value)?;
+        }
+        if value.tag == 0x04 {
+            out.push((oid.value.to_vec(), value.value.to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+/// True iff the certificate carries `BasicConstraints` with `CA:TRUE`.
+fn x509_is_ca(cert_der: &[u8]) -> bool {
+    let Ok(exts) = extract_x509_extensions(cert_der) else {
+        return false;
+    };
+    let Some((_, value)) = exts
+        .iter()
+        .find(|(oid, _)| oid.as_slice() == OID_BASIC_CONSTRAINTS)
+    else {
+        return false;
+    };
+    let Ok((seq, _)) = read_der_tlv(value) else {
+        return false;
+    };
+    if seq.tag != 0x30 || seq.value.is_empty() {
+        return false;
+    }
+    let Ok((ca, _)) = read_der_tlv(seq.value) else {
+        return false;
+    };
+    ca.tag == 0x01 && ca.value.first().copied().unwrap_or(0) != 0
+}
+
+/// True if the certificate carries Android's KeyDescription extension (`1.3.6.1.4.1.11129.2.1.17`)
+/// or has malformed extensions. Keybox CA certs must never carry `.17`; only the leaf we mint may.
+fn x509_has_key_attestation_extension(cert_der: &[u8]) -> bool {
+    extract_x509_extensions(cert_der)
+        .map(|exts| {
+            exts.iter()
+                .any(|(oid, _)| oid.as_slice() == OID_KEY_ATTESTATION)
+        })
+        .unwrap_or(true)
+}
+
 fn extract_x509_subject_der(cert_der: &[u8]) -> Result<Vec<u8>, AttestationError> {
     let elems = parse_tbs_elements(cert_der)?;
     // TBSCertificate: optional [0] version (0xA0), serial, sigAlg, issuer, validity, subject
@@ -835,6 +947,311 @@ fn format_unix_date(ts: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+// ---------------------------------------------------------------------------
+// Optional Automatic Keybox Updater (`evoker.qzz.io` + Google Public Attestation CRL)
+// ---------------------------------------------------------------------------
+
+pub const KEYBOX_CATALOG_URL: &str = "https://evoker.qzz.io/keys.json";
+pub const KEYBOX_CATALOG_BASE_URL: &str = "https://evoker.qzz.io/";
+pub const GOOGLE_ATTESTATION_CRL_URL: &str = "https://android.googleapis.com/attestation/status";
+
+/// Normalize an X.509 serial hex string to lowercase with leading zeros stripped,
+/// matching Google's attestation CRL key format.
+pub fn normalize_serial_hex(s: &str) -> String {
+    let lower = s.trim().to_ascii_lowercase();
+    let trimmed = lower.trim_start_matches('0');
+    if trimmed.is_empty() && !lower.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parse an RFC 3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+00:00)`)
+/// into Unix epoch seconds.
+pub fn parse_iso8601_utc(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Optional fractional seconds followed by Z or +/-HH:MM
+    let mut tz_rest = &s[19..];
+    if let Some(after_dot) = tz_rest.strip_prefix('.') {
+        let digits = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        tz_rest = &after_dot[digits..];
+    }
+    let tz_offset_secs: i64 = if tz_rest.is_empty() || tz_rest == "Z" || tz_rest == "z" {
+        0
+    } else if tz_rest.len() == 6
+        && (tz_rest.starts_with('+') || tz_rest.starts_with('-'))
+        && tz_rest.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if tz_rest.starts_with('+') { 1 } else { -1 };
+        let th: i64 = tz_rest[1..3].parse().ok()?;
+        let tm: i64 = tz_rest[4..6].parse().ok()?;
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KeyboxCatalogEntry {
+    pub sha256_xml: String,
+    pub file: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub green: i32,
+    #[serde(default)]
+    pub red: i32,
+    #[serde(default)]
+    pub crl_revoked: bool,
+    #[serde(default)]
+    pub chain_ok: bool,
+    #[serde(default)]
+    pub key_match: bool,
+    #[serde(default)]
+    pub serials: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleCrlResponse {
+    #[serde(default)]
+    entries: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Download Google's public passive attestation revocation list (CRL).
+/// Never submits any user keybox or serial to Google — fetches the static public JSON (~190 KB)
+/// so serials can be checked 100% locally offline.
+pub async fn fetch_google_crl(client: &reqwest::Client) -> Result<HashSet<String>, String> {
+    let resp = client
+        .get(GOOGLE_ATTESTATION_CRL_URL)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("CRL fetch failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("CRL HTTP {}", resp.status()));
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("CRL body read failed: {e}"))?;
+    let parsed: GoogleCrlResponse =
+        serde_json::from_slice(&body).map_err(|e| format!("CRL JSON parse failed: {e}"))?;
+    Ok(parsed
+        .entries
+        .into_keys()
+        .map(|k| normalize_serial_hex(&k))
+        .collect())
+}
+
+/// Check offline whether any certificate serial in `kb` appears in `revoked_serials`.
+pub fn is_keybox_revoked(kb: &Keybox, revoked_serials: &HashSet<String>) -> bool {
+    kb.chain_serials_hex()
+        .iter()
+        .any(|s| revoked_serials.contains(s))
+}
+
+/// Filter and rank catalog candidates:
+/// - Must be `chain_ok`, `key_match`, `!crl_revoked`, `status` in `{"strong", "valid"}`,
+///   and have no serial in `revoked_serials`.
+/// - Prefers candidates with `> 48h` remaining; falls back to `> 12h` if none have `> 48h`.
+/// - Ranks by `(status == "strong", green >= 3, green, expires_at, updated_at)` descending.
+pub fn select_ranked_catalog_entries<'a>(
+    entries: &'a [KeyboxCatalogEntry],
+    revoked_serials: &HashSet<String>,
+    now_secs: i64,
+) -> Vec<&'a KeyboxCatalogEntry> {
+    let filter_with_floor = |min_rem_secs: i64| -> Vec<&'a KeyboxCatalogEntry> {
+        let floor = now_secs + min_rem_secs;
+        let mut out: Vec<&'a KeyboxCatalogEntry> = entries
+            .iter()
+            .filter(|e| {
+                !e.crl_revoked
+                    && e.chain_ok
+                    && e.key_match
+                    && !e.file.is_empty()
+                    && !e.sha256_xml.is_empty()
+                    && (e.status == "strong" || e.status == "valid")
+                    && parse_iso8601_utc(&e.expires_at).map(|t| t > floor).unwrap_or(false)
+                    && e.serials
+                        .iter()
+                        .all(|s| !revoked_serials.contains(&normalize_serial_hex(s)))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let key = |e: &KeyboxCatalogEntry| {
+                (
+                    if e.status == "strong" { 1u8 } else { 0u8 },
+                    if e.green >= 3 { 1u8 } else { 0u8 },
+                    e.green,
+                    parse_iso8601_utc(&e.expires_at).unwrap_or(0),
+                    parse_iso8601_utc(&e.updated_at).unwrap_or(0),
+                )
+            };
+            key(b).cmp(&key(a))
+        });
+        out
+    };
+
+    let preferred = filter_with_floor(48 * 3600);
+    if !preferred.is_empty() {
+        preferred
+    } else {
+        filter_with_floor(12 * 3600)
+    }
+}
+
+/// Download, SHA-256 verify, parse, and locally validate the best keybox from `evoker.qzz.io`.
+/// Returns `(xml_string, parsed_keybox, source_description)`.
+pub async fn fetch_and_verify_best_keybox(
+    client: &reqwest::Client,
+    revoked_serials: &HashSet<String>,
+) -> Result<(String, Keybox, String), String> {
+    let resp = client
+        .get(KEYBOX_CATALOG_URL)
+        .header("Cache-Control", "no-cache")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Catalog fetch failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Catalog HTTP {}", resp.status()));
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Catalog read failed: {e}"))?;
+    let entries: Vec<KeyboxCatalogEntry> =
+        serde_json::from_slice(&body).map_err(|e| format!("Catalog JSON parse failed: {e}"))?;
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let candidates = select_ranked_catalog_entries(&entries, revoked_serials, now_secs);
+    if candidates.is_empty() {
+        return Err("No valid unrevoked keybox available in catalog".into());
+    }
+
+    let mut last_err = String::from("No candidate passed verification");
+    for entry in candidates.into_iter().take(4) {
+        let rel = entry.file.trim_start_matches('/');
+        if rel.contains("..") || rel.contains("://") {
+            continue;
+        }
+        let url = format!("{KEYBOX_CATALOG_BASE_URL}{rel}");
+        let dl = match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => match r.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = format!("Download read failed for {}: {e}", entry.file);
+                    continue;
+                }
+            },
+            Ok(r) => {
+                last_err = format!("Download HTTP {} for {}", r.status(), entry.file);
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("Download failed for {}: {e}", entry.file);
+                continue;
+            }
+        };
+
+        // Strict SHA-256 check against catalog digest
+        let digest_hex = hex::encode(Sha256::digest(&dl));
+        if !digest_hex.eq_ignore_ascii_case(&entry.sha256_xml) {
+            last_err = format!("SHA-256 mismatch for {}", entry.file);
+            continue;
+        }
+
+        let Ok(xml) = String::from_utf8(dl.to_vec()) else {
+            last_err = format!("Non-UTF8 XML in {}", entry.file);
+            continue;
+        };
+
+        // Independent local cryptographic & X.509 validation (never blindly trust catalog flags)
+        let kb = match Keybox::from_xml(&xml) {
+            Ok(k) => k,
+            Err(e) => {
+                last_err = format!("Local keybox parse failed for {}: {e}", entry.file);
+                continue;
+            }
+        };
+        if !kb.summary().has_google_root {
+            last_err = format!("Candidate {} does not chain to Google root", entry.file);
+            continue;
+        }
+        if !kb.summary().key_matches_cert0 {
+            last_err = format!("Candidate {} private key does not match cert0", entry.file);
+            continue;
+        }
+        if kb.is_expired() {
+            last_err = format!("Candidate {} is already expired", entry.file);
+            continue;
+        }
+        if is_keybox_revoked(&kb, revoked_serials) {
+            last_err = format!("Candidate {} serial is revoked in Google CRL", entry.file);
+            continue;
+        }
+
+        let label = if !entry.source.is_empty() {
+            entry.source.clone()
+        } else if !entry.filename.is_empty() {
+            entry.filename.clone()
+        } else {
+            entry.file.clone()
+        };
+        return Ok((xml, kb, label));
+    }
+
+    Err(last_err)
 }
 
 /// Offline verification that `signing_key`'s public key matches `cert0`'s SubjectPublicKeyInfo.
@@ -1077,6 +1494,16 @@ mod tests {
         tbs.extend_from_slice(&der_sequence(&validity));
         tbs.extend_from_slice(&encode_cn_name(subject_cn));
         tbs.extend_from_slice(&spki);
+        let mut exts = Vec::new();
+        for (oid, value) in [
+            (&[2u32, 5, 29, 19][..], der_sequence(&der_bool(true))), // BasicConstraints CA:TRUE
+            (&[2u32, 5, 29, 15][..], der_bit_string(&[0x04], 2)),   // KeyUsage keyCertSign
+        ] {
+            let mut ext = der_oid(oid);
+            ext.extend_from_slice(&der_octet_string(&value));
+            exts.extend_from_slice(&der_sequence(&ext));
+        }
+        tbs.extend_from_slice(&der_explicit_tag(3, &der_sequence(&exts)));
         let tbs_der = der_sequence(&tbs);
 
         let sig: p256::ecdsa::Signature = signer.sign(&tbs_der);
@@ -1199,6 +1626,11 @@ mod tests {
         tbs.extend_from_slice(&der_sequence(&validity));
         tbs.extend_from_slice(&encode_cn_name("Expired TEE Batch"));
         tbs.extend_from_slice(&spki);
+        let mut exts = Vec::new();
+        let mut bc_ext = der_oid(&[2, 5, 29, 19]);
+        bc_ext.extend_from_slice(&der_octet_string(&der_sequence(&der_bool(true))));
+        exts.extend_from_slice(&der_sequence(&bc_ext));
+        tbs.extend_from_slice(&der_explicit_tag(3, &der_sequence(&exts)));
         let tbs_der = der_sequence(&tbs);
         let sig: p256::ecdsa::Signature = root_signer.sign(&tbs_der);
         let mut cert = Vec::new();
@@ -1218,5 +1650,118 @@ mod tests {
         assert!(kb.summary().expired);
         assert_eq!(kb.summary().not_after_date.as_deref(), Some("2021-01-01"));
         assert!(kb.summary().key_matches_cert0);
+    }
+
+    #[test]
+    fn keybox_catalog_ranking_and_crl_filter() {
+        assert_eq!(normalize_serial_hex("00AB12"), "ab12");
+        assert_eq!(normalize_serial_hex("0000"), "0");
+        assert_eq!(
+            parse_iso8601_utc("2026-12-24T16:50:20+00:00"),
+            Some(1_798_131_020)
+        );
+        assert_eq!(
+            parse_iso8601_utc("2026-12-13T17:17:35.495497+00:00"),
+            Some(1_797_182_255)
+        );
+
+        let now = parse_iso8601_utc("2026-12-14T18:00:00Z").unwrap();
+        let make = |file: &str, status: &str, green: i32, exp: &str, serial: &str| {
+            KeyboxCatalogEntry {
+                sha256_xml: "deadbeef".into(),
+                file: file.into(),
+                filename: file.into(),
+                updated_at: "2026-12-13T17:00:00Z".into(),
+                expires_at: exp.into(),
+                status: status.into(),
+                green,
+                red: 0,
+                crl_revoked: false,
+                chain_ok: true,
+                key_match: true,
+                serials: vec![serial.into()],
+                source: file.into(),
+            }
+        };
+        let entries = vec![
+            make("revoked.xml", "strong", 3, "2026-12-30T00:00:00Z", "00bad1"),
+            make("ungraded.xml", "valid", 0, "2026-12-28T00:00:00Z", "good2"),
+            make("best.xml", "strong", 3, "2026-12-24T16:50:20+00:00", "good3"),
+            make("soon.xml", "strong", 3, "2026-12-15T10:00:00Z", "good4"),
+        ];
+        let mut crl = HashSet::new();
+        crl.insert("bad1".to_string());
+        let ranked = select_ranked_catalog_entries(&entries, &crl, now);
+        assert_eq!(ranked.len(), 2); // revoked filtered out, <48h skipped since >48h exists
+        assert_eq!(ranked[0].file, "best.xml");
+        assert_eq!(ranked[1].file, "ungraded.xml");
+    }
+
+    #[test]
+    fn keybox_rejects_non_ca_and_leaf_attestation_cert() {
+        let root_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let root_signer = p256::ecdsa::SigningKey::from(&root_sk);
+        let leaf_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let leaf_pk_pem = leaf_sk
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let root_der = make_self_signed_test_cert(&root_sk, "Test Root CA", "Test Root CA", &root_signer);
+
+        let build_cert = |include_ca: bool, include_attest_oid: bool| -> Vec<u8> {
+            let spki = encode_ec_p256_spki(&leaf_sk.public_key().to_sec1_bytes());
+            let sig_alg = der_sequence(&der_oid(&[1, 2, 840, 10045, 4, 3, 2]));
+            let mut validity = Vec::new();
+            validity.extend_from_slice(&der_tlv(0x17, b"250101000000Z"));
+            validity.extend_from_slice(&der_tlv(0x17, b"350101000000Z"));
+            let mut tbs = Vec::new();
+            tbs.extend_from_slice(&der_explicit_tag(0, &der_integer_u64(2)));
+            tbs.extend_from_slice(&der_integer_u64(0x9999));
+            tbs.extend_from_slice(&sig_alg);
+            tbs.extend_from_slice(&encode_cn_name("Test Root CA"));
+            tbs.extend_from_slice(&der_sequence(&validity));
+            tbs.extend_from_slice(&encode_cn_name("Android Keystore Key"));
+            tbs.extend_from_slice(&spki);
+            let mut exts = Vec::new();
+            if include_ca {
+                let mut ext = der_oid(&[2, 5, 29, 19]);
+                ext.extend_from_slice(&der_octet_string(&der_sequence(&der_bool(true))));
+                exts.extend_from_slice(&der_sequence(&ext));
+            }
+            if include_attest_oid {
+                let mut ext = der_oid(&[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17]);
+                ext.extend_from_slice(&der_octet_string(&der_sequence(&[])));
+                exts.extend_from_slice(&der_sequence(&ext));
+            }
+            if !exts.is_empty() {
+                tbs.extend_from_slice(&der_explicit_tag(3, &der_sequence(&exts)));
+            }
+            let tbs_der = der_sequence(&tbs);
+            let sig: p256::ecdsa::Signature = root_signer.sign(&tbs_der);
+            let mut cert = Vec::new();
+            cert.extend_from_slice(&tbs_der);
+            cert.extend_from_slice(&sig_alg);
+            cert.extend_from_slice(&der_bit_string(sig.to_der().as_bytes(), 0));
+            der_sequence(&cert)
+        };
+
+        let make_xml = |c0: &[u8]| {
+            format!(
+                r#"<AndroidAttestation><Keybox><Key algorithm="ecdsa"><PrivateKey>{leaf_pk_pem}</PrivateKey><CertificateChain><Certificate>{}</Certificate><Certificate>{}</Certificate></CertificateChain></Key></Keybox></AndroidAttestation>"#,
+                der_to_pem("CERTIFICATE", c0),
+                der_to_pem("CERTIFICATE", &root_der),
+            )
+        };
+
+        // 1. Non-CA cert[0] (missing BasicConstraints CA:TRUE) -> must reject
+        let err1 = Keybox::from_xml(&make_xml(&build_cert(false, false))).err().unwrap().to_string();
+        assert!(err1.contains("not a CA"), "unexpected error: {err1}");
+
+        // 2. CA cert[0] that also carries OID 1.3.6.1.4.1.11129.2.1.17 -> must reject
+        let err2 = Keybox::from_xml(&make_xml(&build_cert(true, true))).err().unwrap().to_string();
+        assert!(err2.contains("KeyDescription"), "unexpected error: {err2}");
+
+        // 3. Valid CA cert[0] without .17 -> must accept
+        assert!(Keybox::from_xml(&make_xml(&build_cert(true, false))).is_ok());
     }
 }

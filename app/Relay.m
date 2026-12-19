@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static NSString *const kFileProviderDomainId   = @"relay-android";
@@ -1088,7 +1089,9 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, assign) BOOL keyboxLoaded;
 @property (nonatomic, copy) NSString *keyboxSummary;
 @property (nonatomic, assign) BOOL keyboxExpired;
+@property (nonatomic, assign) BOOL keyboxRevoked;
 @property (nonatomic, copy) NSString *keyboxExpiresAt;
+@property (nonatomic, assign) BOOL keyboxAutoUpdate;
 @property (nonatomic, assign) BOOL attestationSent;
 @property (nonatomic, assign) BOOL appcastAvailable;
 @property (nonatomic, assign) BOOL appcastActive;
@@ -1101,6 +1104,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, copy) NSString *lastSyncedClipboardText;
 @property (nonatomic, strong) NSTimer *focusPollTimer;
 @property (nonatomic, strong) NSNumber *lastKnownMacFocused;
+@property (nonatomic, copy) NSString *lastDndAssertionsSignature;
 @property (nonatomic, assign) NSTimeInterval suppressMacFocusSyncUntil;
 @property (nonatomic, assign) NSTimeInterval lastRemoteDndApplyTime;
 @property (nonatomic, assign) BOOL dndShortcutsChecked;
@@ -1133,6 +1137,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 - (void)onOpenFinderFiles:(id)sender;
 - (void)onImportKeybox:(id)sender;
 - (void)onClearKeybox:(id)sender;
+- (void)onToggleKeyboxAutoUpdate:(id)sender;
+- (void)onUpdateKeyboxNow:(id)sender;
 - (void)onTriggerAppcastSetup:(id)sender;
 - (void)onRefreshAppList:(id)sender;
 - (void)onStopAppcast:(id)sender;
@@ -2189,7 +2195,9 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     // 2. ATTESTATION KEYBOX
     NSMutableArray<NSView *> *kbRows = [NSMutableArray array];
     if (a.keyboxLoaded) {
-        if (a.keyboxExpired) {
+        if (a.keyboxRevoked) {
+            [kbRows addObject:makeInfoRow(@"exclamationmark.triangle.fill", [NSColor systemOrangeColor], @"Revoked — update or replace keybox.xml")];
+        } else if (a.keyboxExpired) {
             NSString *expLabel = a.keyboxExpiresAt.length > 0
                 ? [NSString stringWithFormat:@"Expired %@ — replace keybox.xml", a.keyboxExpiresAt]
                 : @"Expired — replace keybox.xml";
@@ -2203,6 +2211,28 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
             }
             [kbRows addObject:makeInfoRow(@"checkmark.seal.fill", [NSColor systemGreenColor], validLabel)];
         }
+    }
+    {
+        BOOL autoUpd = a.keyboxAutoUpdate;
+        RelayHoverButton *btn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        btn.cornerRadius = 6.0;
+        [btn configureIcon:autoUpd ? @"checkmark.circle.fill" : @"circle"
+                 iconColor:autoUpd ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor]
+                  iconSize:11.5
+                     title:@"Auto-Update Keybox"
+                titleColor:[NSColor labelColor]
+                  fontSize:12.0
+                    weight:autoUpd ? NSFontWeightMedium : NSFontWeightRegular
+                  centered:NO];
+        btn.onClick = ^{
+            [weakSelf.app onToggleKeyboxAutoUpdate:nil];
+        };
+        [kbRows addObject:btn];
+    }
+    [kbRows addObject:makeActionRow(@"arrow.down.circle", a.keyboxLoaded ? @"Update Keybox Now" : @"Download Latest Keybox", NO, a.busyAction.length == 0, ^{
+        [weakSelf.app onUpdateKeyboxNow:nil];
+    })];
+    if (a.keyboxLoaded) {
         [kbRows addObject:makeActionRow(@"doc.badge.arrow.up", @"Replace keybox.xml…", NO, YES, ^{
             [weakSelf.app.statusPopover performClose:nil];
             [weakSelf.app onImportKeybox:nil];
@@ -2494,19 +2524,34 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
     [self startDaemon];
 }
 
+static NSString *currentDndAssertionsSignature(void) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/DoNotDisturb/DB/Assertions.json"];
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0) {
+        return @"missing";
+    }
+    return [NSString stringWithFormat:@"%ld.%ld:%lld:%llu",
+            (long)st.st_mtimespec.tv_sec,
+            (long)st.st_mtimespec.tv_nsec,
+            (long long)st.st_size,
+            (unsigned long long)st.st_ino];
+}
+
 - (void)startFocusDndSync {
     // Zero-UI Focus/DND sync via Apple Shortcuts ("Relay DND Status", "Relay DND On", "Relay DND Off").
-    // Note: INFocusStatusCenter cannot be used in ad-hoc signed macOS apps because donotdisturbd
-    // rejects it with DNDErrorDomain Code=1004 (missing Communication Notifications entitlement)
-    // and silently returns isFocused=NO even when Focus is active.
+    // Note: INFocusStatusCenter cannot be used in ad-hoc signed macOS apps (DNDErrorDomain 1004),
+    // and reading ~/Library/DoNotDisturb/DB/Assertions.json requires Full Disk Access. However,
+    // stat() on Assertions.json is always permitted without FDA and its (mtime, size, inode) changes
+    // immediately on every Focus transition. Checking stat() every 1.5s uses ~0% CPU and spawns
+    // `/usr/bin/shortcuts run "Relay DND Status"` ONLY when Focus actually changes (0 spawns while idle!).
     __weak typeof(self) weakSelf = self;
-    self.focusPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.5
+    self.focusPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
                                                           repeats:YES
                                                             block:^(NSTimer * _Nonnull t) {
         (void)t;
         [weakSelf pollMacFocusStatus];
     }];
-    self.focusPollTimer.tolerance = 0.5;
+    self.focusPollTimer.tolerance = 0.4;
     [self refreshDndShortcutsAvailabilityWithCompletion:nil];
 }
 
@@ -2562,16 +2607,28 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
 
     // Periodically re-check Shortcuts list if any of the 3 Relay DND shortcuts isn't installed yet
     if (!self.hasRelayDndStatusShortcut || !self.hasRelayDndOnShortcut || !self.hasRelayDndOffShortcut) {
-        if (CFAbsoluteTimeGetCurrent() - self.lastShortcutListRefresh > 10.0) {
+        if (CFAbsoluteTimeGetCurrent() - self.lastShortcutListRefresh > 120.0) {
             [self refreshDndShortcutsAvailabilityWithCompletion:nil];
         }
     }
+    NSString *sig = currentDndAssertionsSignature();
     NSTimeInterval pollStartedAt = CFAbsoluteTimeGetCurrent();
-    if (!self.hasRelayDndStatusShortcut || self.focusPollInFlight || pollStartedAt < self.suppressMacFocusSyncUntil) {
+    if (pollStartedAt < self.suppressMacFocusSyncUntil) {
+        // Absorb Assertions.json changes triggered by our own remote DND apply.
+        self.lastDndAssertionsSignature = sig;
         return;
     }
+    if (!self.hasRelayDndStatusShortcut || self.focusPollInFlight) {
+        return;
+    }
+    BOOL needsInitialSeed = (self.lastKnownMacFocused == nil);
+    BOOL fileChanged = (self.lastDndAssertionsSignature == nil || ![sig isEqualToString:self.lastDndAssertionsSignature]);
+    if (!needsInitialSeed && !fileChanged) {
+        return;
+    }
+    self.lastDndAssertionsSignature = sig;
 
-    // Query current Focus via the user-approved "Relay DND Status" Shortcut
+    // Query current Focus via the user-approved "Relay DND Status" Shortcut (on change only!)
     self.focusPollInFlight = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -4414,6 +4471,19 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     [self sendDaemonCommand:@{@"cmd": @"clear_keybox"}];
 }
 
+- (void)onToggleKeyboxAutoUpdate:(id)sender {
+    (void)sender;
+    BOOL next = !self.keyboxAutoUpdate;
+    self.keyboxAutoUpdate = next;
+    [self refreshPopoverUI];
+    [self sendDaemonCommand:@{@"cmd": @"set_keybox_auto_update", @"enabled": @(next)}];
+}
+
+- (void)onUpdateKeyboxNow:(id)sender {
+    (void)sender;
+    [self sendDaemonCommand:@{@"cmd": @"update_keybox_now"}];
+}
+
 - (void)onTriggerAppcastSetup:(id)sender {
     (void)sender;
     [self sendDaemonCommand:@{@"cmd": @"trigger_appcast_setup"}];
@@ -4575,7 +4645,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             self.keyboxLoaded = [ev[@"keybox_loaded"] boolValue];
             self.keyboxSummary = [ev[@"keybox_summary"] isKindOfClass:[NSString class]] ? ev[@"keybox_summary"] : nil;
             self.keyboxExpired = [ev[@"keybox_expired"] boolValue];
+            self.keyboxRevoked = [ev[@"keybox_revoked"] boolValue];
             self.keyboxExpiresAt = [ev[@"keybox_expires_at"] isKindOfClass:[NSString class]] ? ev[@"keybox_expires_at"] : nil;
+            self.keyboxAutoUpdate = [ev[@"keybox_auto_update"] boolValue];
             self.attestationSent = [ev[@"attestation_sent"] boolValue];
             self.appcastAvailable = [ev[@"appcast_available"] boolValue];
             self.appcastActive = [ev[@"appcast_active"] boolValue];
@@ -4709,6 +4781,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                                 [action isEqualToString:@"google_sign_out"] ||
                                 [action isEqualToString:@"sync_credentials"] ||
                                 [action isEqualToString:@"import_keybox"] ||
+                                [action isEqualToString:@"update_keybox"] ||
                                 [action isEqualToString:@"clear_keybox"]);
             NSString *bannerTitle = ok ? (isAppAction ? @"Relay" : self.deviceName) : @"Relay Error";
             [self postLocalBanner:bannerTitle body:msg];

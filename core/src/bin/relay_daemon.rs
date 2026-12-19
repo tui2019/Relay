@@ -14,7 +14,9 @@ use relay_core::appcast::{
     GetIconResponse, RemoteControlEvent, TouchPointer, TouchTombstone, TriggerSetupFlowRequest,
     SETUP_FEATURE_APP_CAST,
 };
-use relay_core::attestation::Keybox;
+use relay_core::attestation::{
+    fetch_and_verify_best_keybox, fetch_google_crl, is_keybox_revoked, Keybox,
+};
 use relay_core::cdm::{CdmEvent, CdmSecureChannel};
 use relay_core::devicelink::{
     CanFormCompanionTransportResponse, CompanionTransportBoolMsg, CompanionTransportCapabilities,
@@ -106,6 +108,10 @@ enum DaemonCommand {
         path: String,
     },
     ClearKeybox,
+    SetKeyboxAutoUpdate {
+        enabled: bool,
+    },
+    UpdateKeyboxNow,
     TriggerAppcastSetup,
     ListApps,
     FetchIcons {
@@ -165,6 +171,8 @@ enum DaemonCommand {
 struct RelayConfig {
     #[serde(default)]
     preferred_device: Option<String>,
+    #[serde(default)]
+    keybox_auto_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -199,7 +207,9 @@ struct StatusSnapshot {
     keybox_loaded: bool,
     keybox_summary: Option<String>,
     keybox_expired: bool,
+    keybox_revoked: bool,
     keybox_expires_at: Option<String>,
+    keybox_auto_update: bool,
     attestation_sent: bool,
     appcast_available: bool,
     appcast_active: bool,
@@ -333,7 +343,9 @@ struct SharedState {
     keybox_loaded: bool,
     keybox_summary: Option<String>,
     keybox_expired: bool,
+    keybox_revoked: bool,
     keybox_expires_at: Option<String>,
+    keybox_auto_update: bool,
     attestation_sent: bool,
     appcast_available: bool,
     appcast_active: bool,
@@ -372,7 +384,9 @@ impl SharedState {
             keybox_loaded: self.keybox_loaded,
             keybox_summary: self.keybox_summary.clone(),
             keybox_expired: self.keybox_expired,
+            keybox_revoked: self.keybox_revoked,
             keybox_expires_at: self.keybox_expires_at.clone(),
+            keybox_auto_update: self.keybox_auto_update,
             attestation_sent: self.attestation_sent,
             appcast_available: self.appcast_available,
             appcast_active: self.appcast_active,
@@ -461,6 +475,125 @@ fn format_keybox_summary(kb: &Keybox) -> String {
         }
     }
     parts.join(" · ")
+}
+
+/// Threshold below which an otherwise valid, unrevoked keybox is proactively rotated (48 hours).
+const KEYBOX_ROTATE_BEFORE_EXPIRY_SECS: i64 = 48 * 3600;
+
+async fn perform_keybox_update_check(
+    force_check: bool,
+    keybox_slot: &Arc<RwLock<Option<Arc<Keybox>>>>,
+    stored_keybox_path: &PathBuf,
+    state: &Arc<Mutex<SharedState>>,
+    cancel_dl_tx: &mpsc::Sender<()>,
+    crl_cache: &Arc<Mutex<Option<(std::time::SystemTime, std::collections::HashSet<String>)>>>,
+) -> Result<Option<String>, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Relay/1.0")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    // 1. Fetch (or reuse 6h-cached) Google passive public CRL — never sends any user keybox data.
+    let cached_crl = if !force_check {
+        let guard = crl_cache.lock().await;
+        guard
+            .as_ref()
+            .filter(|(ts, _)| {
+                ts.elapsed()
+                    .map(|d| d < Duration::from_secs(6 * 3600))
+                    .unwrap_or(false)
+            })
+            .map(|(_, set)| set.clone())
+    } else {
+        None
+    };
+
+    let revoked_serials = match cached_crl {
+        Some(set) => set,
+        None => {
+            let fresh = fetch_google_crl(&client).await?;
+            *crl_cache.lock().await = Some((std::time::SystemTime::now(), fresh.clone()));
+            fresh
+        }
+    };
+
+    // 2. Inspect currently loaded keybox against expiry (< 48h) and Google's CRL.
+    let current_kb = keybox_slot.read().await.clone();
+    let (needs_update, cur_not_after, cur_expired, cur_revoked) = match &current_kb {
+        None => (true, None, false, false),
+        Some(kb) => {
+            let expired = kb.is_expired();
+            let revoked = is_keybox_revoked(kb, &revoked_serials);
+            let expiring_soon = kb
+                .seconds_until_expiry()
+                .map(|rem| rem < KEYBOX_ROTATE_BEFORE_EXPIRY_SECS)
+                .unwrap_or(false);
+            let bad_key = !kb.summary().key_matches_cert0 || !kb.summary().has_google_root;
+            (
+                expired || revoked || expiring_soon || bad_key,
+                kb.summary().not_after_unix,
+                expired,
+                revoked,
+            )
+        }
+    };
+
+    // Reflect live CRL revocation / expiry state in UI even before (or if) catalog download fails.
+    {
+        let mut st = state.lock().await;
+        if st.keybox_expired != cur_expired || st.keybox_revoked != cur_revoked {
+            st.keybox_expired = cur_expired;
+            st.keybox_revoked = cur_revoked;
+            st.emit_status();
+        }
+    }
+
+    if !needs_update && !force_check {
+        return Ok(None);
+    }
+
+    // 3. Fetch, SHA-256 verify, parse, and locally validate best candidate from `evoker.qzz.io`.
+    let (xml, new_kb, source_label) = fetch_and_verify_best_keybox(&client, &revoked_serials).await?;
+
+    // If current keybox is still valid & unrevoked (>48h left) and user clicked manual check,
+    // only replace when the catalog offers a strictly longer expiry — never downgrade!
+    if !needs_update {
+        let new_na = new_kb.summary().not_after_unix.unwrap_or(0);
+        let old_na = cur_not_after.unwrap_or(0);
+        if new_na <= old_na {
+            return Ok(None);
+        }
+    }
+
+    // 4. Atomic swap with backup of the previous keybox (`keybox.xml.bak`).
+    if stored_keybox_path.exists() {
+        let bak_path = stored_keybox_path.with_extension("xml.bak");
+        let _ = fs::copy(stored_keybox_path, &bak_path);
+    }
+    let tmp_path = stored_keybox_path.with_extension("xml.tmp");
+    write_secret_file(&tmp_path, xml.as_bytes())
+        .map_err(|e| format!("Failed writing temp keybox: {e}"))?;
+    fs::rename(&tmp_path, stored_keybox_path)
+        .map_err(|e| format!("Failed swapping keybox.xml: {e}"))?;
+
+    let summary = format_keybox_summary(&new_kb);
+    let expires_at = new_kb.summary().not_after_date.clone();
+    *keybox_slot.write().await = Some(Arc::new(new_kb));
+    {
+        let mut st = state.lock().await;
+        st.keybox_loaded = true;
+        st.keybox_summary = Some(summary.clone());
+        st.keybox_expired = false;
+        st.keybox_revoked = false;
+        st.keybox_expires_at = expires_at.clone();
+        st.emit_status();
+    }
+    let _ = cancel_dl_tx.try_send(());
+
+    let exp_str = expires_at.as_deref().unwrap_or("unknown");
+    Ok(Some(format!(
+        "Updated keybox ({source_label}, valid until {exp_str})"
+    )))
 }
 
 enum NotifAction {
@@ -1759,8 +1892,6 @@ async fn run_devicelink_session(
     let mut ka_seq: u32 = 1;
     let mut last_rx_at = tokio::time::Instant::now();
     let mut last_rx_wall = std::time::SystemTime::now();
-    let mut last_ble_battery_probe = std::time::Instant::now();
-    let ble_probe_in_flight = Arc::new(AtomicBool::new(false));
 
     let result: Result<(), String> = loop {
         tokio::select! {
@@ -1775,11 +1906,9 @@ async fn run_devicelink_session(
                 if last_rx_at.elapsed() > Duration::from_secs(12) || wall_elapsed > Duration::from_secs(16) {
                     break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
                 }
-                // While on personal WPA2/WPA3 Wi-Fi, Android keeps BLE SharedConnectivity active
-                // alongside Wi-Fi LAN TCP (`TetherChimeraService.java:189-205`). Refresh battery %
-                // over idle BLE every 2 minutes (skipping during active AppCast streams) and expire
-                // cached values after 5 minutes if a refresh hasn't succeeded.
-                let should_probe_ble = {
+                // Expire cached BLE battery percentage after 5 minutes without a fresh probe so
+                // the menu bar never displays a frozen percentage during long Wi-Fi LAN sessions.
+                {
                     let mut st = state.lock().await;
                     if st.battery_percent.is_some()
                         && st
@@ -1792,47 +1921,6 @@ async fn run_devicelink_session(
                         st.cell_provider = None;
                         st.emit_status();
                     }
-                    st.instant_hotspot_flag
-                        && !st.appcast_active
-                        && last_ble_battery_probe.elapsed() >= Duration::from_secs(120)
-                };
-                if should_probe_ble && !ble_probe_in_flight.swap(true, Ordering::Relaxed) {
-                    last_ble_battery_probe = std::time::Instant::now();
-                    let mb = mac_bridge.to_string();
-                    let pid = peripheral_id.to_string();
-                    let did = device_id.to_string();
-                    let dname = device_name.to_string();
-                    let st_bg = state.clone();
-                    let ble_bg = ble_lock.clone();
-                    let flag_bg = ble_probe_in_flight.clone();
-                    tokio::spawn(async move {
-                        if let Ok(_guard) = ble_bg.try_lock() {
-                            match run_tether_ble(&mb, &pid, &did, &dname, peer_key_seed, TetherMode::Probe).await {
-                                Ok(tr) => {
-                                    let mut st = st_bg.lock().await;
-                                    if tr.battery_percent.is_some() {
-                                        st.battery_percent = tr.battery_percent;
-                                        st.battery_updated_at = Some(std::time::Instant::now());
-                                    }
-                                    if tr.cell_provider.is_some() {
-                                        st.cell_provider = tr.cell_provider;
-                                    }
-                                    st.emit_status();
-                                }
-                                Err(_) => {
-                                    let mut st = st_bg.lock().await;
-                                    st.instant_hotspot_flag = false;
-                                    if st.battery_percent.is_some() {
-                                        st.battery_percent = None;
-                                        st.battery_updated_at = None;
-                                        st.cell_provider = None;
-                                        st.emit_status();
-                                    }
-                                }
-                            }
-                        }
-                        flag_bg.store(false, Ordering::Relaxed);
-                    });
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
@@ -3168,7 +3256,9 @@ async fn main() {
         keybox_loaded: initial_kb_summary.is_some(),
         keybox_summary: initial_kb_summary,
         keybox_expired: initial_kb_expired,
+        keybox_revoked: false,
         keybox_expires_at: initial_kb_expires_at,
+        keybox_auto_update: initial_config.keybox_auto_update,
         preferred_device: initial_config.preferred_device,
         ..Default::default()
     }));
@@ -3193,7 +3283,69 @@ async fn main() {
     let (cdm_clip_tx, mut cdm_clip_rx) = mpsc::channel::<String>(16);
     let (cdm_dnd_tx, mut cdm_dnd_rx) = mpsc::channel::<bool>(16);
     let (cancel_dl_tx, mut cancel_dl_rx) = mpsc::channel::<()>(4);
+    let (kb_wake_tx, mut kb_wake_rx) = mpsc::channel::<()>(4);
+    let crl_cache: Arc<Mutex<Option<(std::time::SystemTime, std::collections::HashSet<String>)>>> =
+        Arc::new(Mutex::new(None));
     let active_appcast: Arc<Mutex<Option<ActiveAppCast>>> = Arc::new(Mutex::new(None));
+
+    // Optional automatic keybox updater (only runs when user opts in via Settings toggle):
+    // - Checks Google's passive public CRL every 6h (wall-clock, sleep-resilient)
+    // - Only downloads from `evoker.qzz.io` when no keybox is installed, the current keybox
+    //   expires in < 48h (or is expired), or any serial in the current chain is CRL-revoked.
+    {
+        let keybox_slot = keybox_slot.clone();
+        let stored_keybox_path = stored_keybox_path.clone();
+        let state = state.clone();
+        let cancel_dl_tx = cancel_dl_tx.clone();
+        let crl_cache = crl_cache.clone();
+        tokio::spawn(async move {
+            let mut last_check_wall: Option<std::time::SystemTime> = None;
+            let _ = tokio::time::timeout(Duration::from_secs(6), kb_wake_rx.recv()).await;
+            loop {
+                let enabled = state.lock().await.keybox_auto_update;
+                if enabled {
+                    let due = last_check_wall
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d >= Duration::from_secs(6 * 3600))
+                        .unwrap_or(true);
+                    if due {
+                        last_check_wall = Some(std::time::SystemTime::now());
+                        match perform_keybox_update_check(
+                            false,
+                            &keybox_slot,
+                            &stored_keybox_path,
+                            &state,
+                            &cancel_dl_tx,
+                            &crl_cache,
+                        )
+                        .await
+                        {
+                            Ok(Some(msg)) => log_msg(format!("Auto keybox update: {msg}")),
+                            Ok(None) => {}
+                            Err(e) => {
+                                log_msg(format!("Auto keybox check failed: {e}"));
+                                // Retry sooner (30 min) on transient network errors
+                                last_check_wall = std::time::SystemTime::now()
+                                    .checked_sub(Duration::from_secs(5 * 3600 + 30 * 60));
+                            }
+                        }
+                    }
+                    // Poll wall-clock every 10 min (or wake immediately on toggle)
+                    if tokio::time::timeout(Duration::from_secs(10 * 60), kb_wake_rx.recv())
+                        .await
+                        .is_ok()
+                    {
+                        last_check_wall = None;
+                    }
+                } else {
+                    last_check_wall = None;
+                    if kb_wake_rx.recv().await.is_none() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 
     // Periodic Google Cloud credential auto-refresh task (immediately on startup if signed in,
     // then whenever wall-clock age >= 12h — resilient across MacBook lid-closed sleep and well
@@ -3466,6 +3618,7 @@ async fn main() {
                                     st.keybox_loaded = true;
                                     st.keybox_summary = Some(summary.clone());
                                     st.keybox_expired = expired;
+                                    st.keybox_revoked = false;
                                     st.keybox_expires_at = expires_at.clone();
                                     if expired {
                                         st.attestation_sent = false;
@@ -3522,6 +3675,7 @@ async fn main() {
                             st.keybox_loaded = false;
                             st.keybox_summary = None;
                             st.keybox_expired = false;
+                            st.keybox_revoked = false;
                             st.keybox_expires_at = None;
                             st.attestation_sent = false;
                             st.appcast_available = false;
@@ -3533,6 +3687,81 @@ async fn main() {
                             action: "clear_keybox".into(),
                             ok: true,
                             message: "Removed attestation keybox".into(),
+                        });
+                    }
+                    DaemonCommand::SetKeyboxAutoUpdate { enabled } => {
+                        let pref = {
+                            let mut st = state.lock().await;
+                            st.keybox_auto_update = enabled;
+                            st.emit_status();
+                            st.preferred_device.clone()
+                        };
+                        let cfg = RelayConfig {
+                            preferred_device: pref,
+                            keybox_auto_update: enabled,
+                        };
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                            let _ = write_secret_file(&config_path, &bytes);
+                        }
+                        log_msg(format!(
+                            "Automatic keybox updates {}",
+                            if enabled { "enabled" } else { "disabled" }
+                        ));
+                        if enabled {
+                            let _ = kb_wake_tx.try_send(());
+                        }
+                    }
+                    DaemonCommand::UpdateKeyboxNow => {
+                        let keybox_slot = keybox_slot.clone();
+                        let stored_keybox_path = stored_keybox_path.clone();
+                        let state = state.clone();
+                        let cancel_dl_tx = cancel_dl_tx.clone();
+                        let crl_cache = crl_cache.clone();
+                        tokio::spawn(async move {
+                            {
+                                let mut st = state.lock().await;
+                                st.busy_action = Some("Checking for keybox update…".into());
+                                st.emit_status();
+                            }
+                            let res = perform_keybox_update_check(
+                                true,
+                                &keybox_slot,
+                                &stored_keybox_path,
+                                &state,
+                                &cancel_dl_tx,
+                                &crl_cache,
+                            )
+                            .await;
+                            {
+                                let mut st = state.lock().await;
+                                st.busy_action = None;
+                                st.emit_status();
+                            }
+                            match res {
+                                Ok(Some(msg)) => {
+                                    log_msg(format!("Manual keybox update: {msg}"));
+                                    emit_json(&DaemonEvent::ActionResult {
+                                        action: "update_keybox".into(),
+                                        ok: true,
+                                        message: msg,
+                                    });
+                                }
+                                Ok(None) => {
+                                    emit_json(&DaemonEvent::ActionResult {
+                                        action: "update_keybox".into(),
+                                        ok: true,
+                                        message: "Keybox is already up to date".into(),
+                                    });
+                                }
+                                Err(e) => {
+                                    log_msg(format!("Manual keybox update failed: {e}"));
+                                    emit_json(&DaemonEvent::ActionResult {
+                                        action: "update_keybox".into(),
+                                        ok: false,
+                                        message: e,
+                                    });
+                                }
+                            }
                         });
                     }
                     DaemonCommand::TriggerAppcastSetup => {
@@ -4140,8 +4369,10 @@ async fn main() {
                         let cleaned = device_name
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty());
+                        let auto_upd = state.lock().await.keybox_auto_update;
                         let cfg = RelayConfig {
                             preferred_device: cleaned.clone(),
+                            keybox_auto_update: auto_upd,
                         };
                         if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
                             let _ = write_secret_file(&config_path, &bytes);
