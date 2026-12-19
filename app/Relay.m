@@ -2,6 +2,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreServices/CoreServices.h>
 #import <FileProvider/FileProvider.h>
 #import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
@@ -14,7 +15,6 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 static NSString *const kFileProviderDomainId   = @"relay-android";
@@ -1102,9 +1102,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, strong) NSTimer *clipboardPollTimer;
 @property (nonatomic, assign) NSInteger lastPasteboardChangeCount;
 @property (nonatomic, copy) NSString *lastSyncedClipboardText;
-@property (nonatomic, strong) NSTimer *focusPollTimer;
+@property (nonatomic, assign) FSEventStreamRef focusFSEventStream;
 @property (nonatomic, strong) NSNumber *lastKnownMacFocused;
-@property (nonatomic, copy) NSString *lastDndAssertionsSignature;
 @property (nonatomic, assign) NSTimeInterval suppressMacFocusSyncUntil;
 @property (nonatomic, assign) NSTimeInterval lastRemoteDndApplyTime;
 @property (nonatomic, assign) BOOL dndShortcutsChecked;
@@ -2524,34 +2523,77 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
     [self startDaemon];
 }
 
-static NSString *currentDndAssertionsSignature(void) {
+/// Try reading ~/Library/DoNotDisturb/DB/Assertions.json directly in-process (works with 0 process
+/// spawns when Full Disk Access is granted). Returns YES and sets *outFocused on success; returns NO
+/// if TCC blocks reading so caller falls back to `Relay DND Status` Shortcut.
+static BOOL readMacFocusDirectlyFromAssertionsJson(BOOL *outFocused) {
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/DoNotDisturb/DB/Assertions.json"];
-    struct stat st;
-    if (stat(path.fileSystemRepresentation, &st) != 0) {
-        return @"missing";
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data || data.length == 0) return NO;
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (err || ![obj isKindOfClass:[NSDictionary class]]) return NO;
+    NSArray *entries = obj[@"data"];
+    if (![entries isKindOfClass:[NSArray class]]) return NO;
+    BOOL active = NO;
+    for (id item in entries) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSArray *records = item[@"storeAssertionRecords"];
+        if ([records isKindOfClass:[NSArray class]] && records.count > 0) {
+            active = YES;
+            break;
+        }
     }
-    return [NSString stringWithFormat:@"%ld.%ld:%lld:%llu",
-            (long)st.st_mtimespec.tv_sec,
-            (long)st.st_mtimespec.tv_nsec,
-            (long long)st.st_size,
-            (unsigned long long)st.st_ino];
+    if (outFocused) *outFocused = active;
+    return YES;
+}
+
+static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
+                                       void *clientCallBackInfo,
+                                       size_t numEvents,
+                                       void *eventPaths,
+                                       const FSEventStreamEventFlags eventFlags[],
+                                       const FSEventStreamEventId eventIds[]) {
+    (void)streamRef;
+    (void)eventFlags;
+    (void)eventIds;
+    RelayApp *app = (__bridge RelayApp *)clientCallBackInfo;
+    if (!app || app.isTerminating) return;
+    NSArray *paths = (__bridge NSArray *)eventPaths;
+    BOOL assertionsChanged = NO;
+    for (size_t i = 0; i < numEvents; i++) {
+        NSString *p = [paths[i] isKindOfClass:[NSString class]] ? paths[i] : @"";
+        if ([p hasSuffix:@"Assertions.json"] || [p hasSuffix:@"/DoNotDisturb/DB"]) {
+            assertionsChanged = YES;
+            break;
+        }
+    }
+    if (assertionsChanged) {
+        [app pollMacFocusStatus];
+    }
 }
 
 - (void)startFocusDndSync {
-    // Zero-UI Focus/DND sync via Apple Shortcuts ("Relay DND Status", "Relay DND On", "Relay DND Off").
-    // Note: INFocusStatusCenter cannot be used in ad-hoc signed macOS apps (DNDErrorDomain 1004),
-    // and reading ~/Library/DoNotDisturb/DB/Assertions.json requires Full Disk Access. However,
-    // stat() on Assertions.json is always permitted without FDA and its (mtime, size, inode) changes
-    // immediately on every Focus transition. Checking stat() every 1.5s uses ~0% CPU and spawns
-    // `/usr/bin/shortcuts run "Relay DND Status"` ONLY when Focus actually changes (0 spawns while idle!).
-    __weak typeof(self) weakSelf = self;
-    self.focusPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
-                                                          repeats:YES
-                                                            block:^(NSTimer * _Nonnull t) {
-        (void)t;
-        [weakSelf pollMacFocusStatus];
-    }];
-    self.focusPollTimer.tolerance = 0.4;
+    // Pure kernel event-driven Focus/DND sync using FSEventStream on ~/Library/DoNotDisturb/DB.
+    // - 0 timers, 0 wakeups/sec, 0.0% idle CPU & battery impact.
+    // - Works WITHOUT Full Disk Access (FSEvents notifies on Assertions.json writes, then runs
+    //   `Relay DND Status` Shortcut once only when Focus changes).
+    // - If Full Disk Access IS granted, reads Assertions.json directly in-process with 0 spawns ever.
+    NSString *dndDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/DoNotDisturb/DB"];
+    FSEventStreamContext ctx = {0, (__bridge void *)self, NULL, NULL, NULL};
+    FSEventStreamRef stream = FSEventStreamCreate(
+        kCFAllocatorDefault,
+        relayFocusFSEventsCallback,
+        &ctx,
+        (__bridge CFArrayRef)@[dndDir],
+        kFSEventStreamEventIdSinceNow,
+        0.25,
+        kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents);
+    if (stream) {
+        FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());
+        FSEventStreamStart(stream);
+        self.focusFSEventStream = stream;
+    }
     [self refreshDndShortcutsAvailabilityWithCompletion:nil];
 }
 
@@ -2605,30 +2647,28 @@ static NSString *currentDndAssertionsSignature(void) {
 - (void)pollMacFocusStatus {
     if (!self.deviceLinkConnected || !self.keyboxLoaded || self.keyboxExpired) return;
 
-    // Periodically re-check Shortcuts list if any of the 3 Relay DND shortcuts isn't installed yet
-    if (!self.hasRelayDndStatusShortcut || !self.hasRelayDndOnShortcut || !self.hasRelayDndOffShortcut) {
-        if (CFAbsoluteTimeGetCurrent() - self.lastShortcutListRefresh > 120.0) {
-            [self refreshDndShortcutsAvailabilityWithCompletion:nil];
-        }
-    }
-    NSString *sig = currentDndAssertionsSignature();
     NSTimeInterval pollStartedAt = CFAbsoluteTimeGetCurrent();
     if (pollStartedAt < self.suppressMacFocusSyncUntil) {
-        // Absorb Assertions.json changes triggered by our own remote DND apply.
-        self.lastDndAssertionsSignature = sig;
         return;
+    }
+
+    // Fast path: if Full Disk Access is granted, read Assertions.json directly in-process (<0.1ms, 0 spawns!)
+    BOOL directFocused = NO;
+    if (readMacFocusDirectlyFromAssertionsJson(&directFocused)) {
+        [self handleObservedMacFocus:directFocused];
+        return;
+    }
+
+    // Fallback (no Full Disk Access): query once via "Relay DND Status" Shortcut on this FSEvent.
+    if (!self.hasRelayDndStatusShortcut || !self.hasRelayDndOnShortcut || !self.hasRelayDndOffShortcut) {
+        if (pollStartedAt - self.lastShortcutListRefresh > 120.0) {
+            [self refreshDndShortcutsAvailabilityWithCompletion:nil];
+        }
     }
     if (!self.hasRelayDndStatusShortcut || self.focusPollInFlight) {
         return;
     }
-    BOOL needsInitialSeed = (self.lastKnownMacFocused == nil);
-    BOOL fileChanged = (self.lastDndAssertionsSignature == nil || ![sig isEqualToString:self.lastDndAssertionsSignature]);
-    if (!needsInitialSeed && !fileChanged) {
-        return;
-    }
-    self.lastDndAssertionsSignature = sig;
 
-    // Query current Focus via the user-approved "Relay DND Status" Shortcut (on change only!)
     self.focusPollInFlight = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -2841,13 +2881,13 @@ static NSString *currentDndAssertionsSignature(void) {
     self.lastPasteboardChangeCount = pb.changeCount;
     self.lastSyncedClipboardText = [pb stringForType:NSPasteboardTypeString] ?: @"";
     __weak typeof(self) weakSelf = self;
-    self.clipboardPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.40
+    self.clipboardPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.75
                                                               repeats:YES
                                                                 block:^(NSTimer * _Nonnull t) {
         (void)t;
         [weakSelf pollLocalClipboard];
     }];
-    self.clipboardPollTimer.tolerance = 0.15;
+    self.clipboardPollTimer.tolerance = 0.35;
 }
 
 - (void)pollLocalClipboard {
@@ -2891,8 +2931,12 @@ static NSString *currentDndAssertionsSignature(void) {
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [self.appcastWaitTimer invalidate];
     self.appcastWaitTimer = nil;
-    [self.focusPollTimer invalidate];
-    self.focusPollTimer = nil;
+    if (self.focusFSEventStream) {
+        FSEventStreamStop(self.focusFSEventStream);
+        FSEventStreamInvalidate(self.focusFSEventStream);
+        FSEventStreamRelease(self.focusFSEventStream);
+        self.focusFSEventStream = NULL;
+    }
     [self.clipboardPollTimer invalidate];
     self.clipboardPollTimer = nil;
     [self.floatingPill hideAnimated:NO];
@@ -4686,6 +4730,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             [self refreshPopoverUI];
 
             if (self.deviceLinkConnected && !wasConnected) {
+                // Seed initial Mac Focus baseline once when DeviceLink comes online.
+                if (self.lastKnownMacFocused == nil) {
+                    [self pollMacFocusStatus];
+                }
                 if (self.fileProviderActive) {
                     // Wait ~2.5s after TCP connect so Remote DeviceLink services (QuickAccessService)
                     // finish advertising before fileproviderd re-enumerates the working set & root.

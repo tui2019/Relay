@@ -1585,6 +1585,7 @@ async fn run_devicelink_session(
     state: Arc<Mutex<SharedState>>,
     dl_connected: Arc<AtomicBool>,
     ble_lock: Arc<Mutex<()>>,
+    derived_keys: Arc<RwLock<Vec<DerivedPresenceKey>>>,
     keybox_slot: Arc<RwLock<Option<Arc<Keybox>>>>,
     qa_rx: &mut mpsc::Receiver<QuickAccessRpc>,
     notif_rx: &mut mpsc::Receiver<NotifAction>,
@@ -1892,6 +1893,9 @@ async fn run_devicelink_session(
     let mut ka_seq: u32 = 1;
     let mut last_rx_at = tokio::time::Instant::now();
     let mut last_rx_wall = std::time::SystemTime::now();
+    let ble_pid_slot = Arc::new(Mutex::new(peripheral_id.to_string()));
+    let mut last_ble_battery_probe = std::time::Instant::now();
+    let ble_probe_in_flight = Arc::new(AtomicBool::new(false));
 
     let result: Result<(), String> = loop {
         tokio::select! {
@@ -1906,14 +1910,16 @@ async fn run_devicelink_session(
                 if last_rx_at.elapsed() > Duration::from_secs(12) || wall_elapsed > Duration::from_secs(16) {
                     break Err("DeviceLink TCP keepalive timeout (peer stopped responding)".into());
                 }
-                // Expire cached BLE battery percentage after 5 minutes without a fresh probe so
-                // the menu bar never displays a frozen percentage during long Wi-Fi LAN sessions.
-                {
+                // On personal WPA2/WPA3 Wi-Fi, Android keeps BLE SharedConnectivity active alongside
+                // Wi-Fi LAN TCP (`TetherChimeraService.java:189-205`). Refresh battery % over idle BLE
+                // every 5 minutes (skipping during AppCast streaming) and handle Android's 15-minute
+                // BLE RPA rotation via a single fast fallback scan if the cached peripheral UUID fails.
+                let should_probe_ble = {
                     let mut st = state.lock().await;
                     if st.battery_percent.is_some()
                         && st
                             .battery_updated_at
-                            .map(|t| t.elapsed() > Duration::from_secs(300))
+                            .map(|t| t.elapsed() > Duration::from_secs(660))
                             .unwrap_or(true)
                     {
                         st.battery_percent = None;
@@ -1921,6 +1927,81 @@ async fn run_devicelink_session(
                         st.cell_provider = None;
                         st.emit_status();
                     }
+                    st.instant_hotspot_flag
+                        && !st.appcast_active
+                        && last_ble_battery_probe.elapsed() >= Duration::from_secs(300)
+                };
+                if should_probe_ble && !ble_probe_in_flight.swap(true, Ordering::Relaxed) {
+                    last_ble_battery_probe = std::time::Instant::now();
+                    let mb = mac_bridge.to_string();
+                    let pid_slot = ble_pid_slot.clone();
+                    let did = device_id.to_string();
+                    let dname = device_name.to_string();
+                    let st_bg = state.clone();
+                    let ble_bg = ble_lock.clone();
+                    let keys_bg = derived_keys.clone();
+                    let flag_bg = ble_probe_in_flight.clone();
+                    tokio::spawn(async move {
+                        if let Ok(_guard) = ble_bg.try_lock() {
+                            let cur_pid = pid_slot.lock().await.clone();
+                            let mut probe_res = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                run_tether_ble(&mb, &cur_pid, &did, &dname, peer_key_seed, TetherMode::Probe),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok());
+
+                            // If cached peripheral UUID failed (e.g. 15-min Android BLE RPA rotation),
+                            // do one quick 4s BLE scan to grab the rotated UUID and retry once.
+                            if probe_res.is_none() {
+                                let keys = keys_bg.read().await.clone();
+                                let pref = st_bg.lock().await.preferred_device.clone();
+                                if let Some(fresh) = scan_for_phone(&mb, &keys, 4, pref.as_deref()).await {
+                                    *pid_slot.lock().await = fresh.peripheral_id.clone();
+                                    if fresh.instant_hotspot_available {
+                                        probe_res = tokio::time::timeout(
+                                            Duration::from_secs(15),
+                                            run_tether_ble(
+                                                &mb,
+                                                &fresh.peripheral_id,
+                                                &did,
+                                                &dname,
+                                                fresh.key_seed,
+                                                TetherMode::Probe,
+                                            ),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok());
+                                    } else {
+                                        // Phone moved to enterprise/non-shareable Wi-Fi -> stop polling
+                                        let mut st = st_bg.lock().await;
+                                        st.instant_hotspot_flag = false;
+                                        if st.battery_percent.is_some() {
+                                            st.battery_percent = None;
+                                            st.battery_updated_at = None;
+                                            st.cell_provider = None;
+                                            st.emit_status();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(tr) = probe_res {
+                                let mut st = st_bg.lock().await;
+                                if tr.battery_percent.is_some() {
+                                    st.battery_percent = tr.battery_percent;
+                                    st.battery_updated_at = Some(std::time::Instant::now());
+                                }
+                                if tr.cell_provider.is_some() {
+                                    st.cell_provider = tr.cell_provider;
+                                }
+                                st.emit_status();
+                            }
+                        }
+                        flag_bg.store(false, Ordering::Relaxed);
+                    });
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
@@ -4863,6 +4944,7 @@ async fn main() {
             state.clone(),
             dl_connected.clone(),
             ble_lock.clone(),
+            derived_keys.clone(),
             keybox_slot.clone(),
             &mut qa_rx,
             &mut notif_rx,

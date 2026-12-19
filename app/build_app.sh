@@ -44,6 +44,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APPEX_DIR/Con
 clang -O2 -fobjc-arc -Wall -Wextra \
   ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -framework Cocoa \
+  -framework CoreServices \
   -framework AVFoundation \
   -framework AudioToolbox \
   -framework CoreMedia \
