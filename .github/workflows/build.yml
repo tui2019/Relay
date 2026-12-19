@@ -45,10 +45,14 @@ jobs:
 
       - name: Verify Universal binaries
         run: |
-          file app/Relay.app/Contents/MacOS/Relay
-          file app/Relay.app/Contents/Resources/relay-daemon
-          file app/Relay.app/Contents/Resources/RelayBridge
-          file app/Relay.app/Contents/PlugIns/RelayFileProvider.appex/Contents/MacOS/RelayFileProvider
+          for bin in \
+            app/Relay.app/Contents/MacOS/Relay \
+            app/Relay.app/Contents/Resources/relay-daemon \
+            app/Relay.app/Contents/Resources/RelayBridge \
+            app/Relay.app/Contents/PlugIns/RelayFileProvider.appex/Contents/MacOS/RelayFileProvider; do
+            file "$bin"
+            otool -l "$bin" | grep -A 3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX"
+          done
           codesign --verify --deep --strict app/Relay.app
 
       - name: Package Relay.app (.dmg and .zip)

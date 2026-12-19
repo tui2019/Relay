@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 
 UNIVERSAL=0
 if [ "${1:-}" = "--universal" ]; then
@@ -42,6 +43,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APPEX_DIR/Contents/MacOS"
 
 clang -O2 -fobjc-arc -Wall -Wextra \
+  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
   ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -framework Cocoa \
   -framework CoreServices \
@@ -62,6 +64,7 @@ clang -O2 -fobjc-arc -Wall -Wextra \
 
 echo "4/5 Compiling native macOS FileProvider extension (Finder Locations sidebar)..."
 clang -O2 -fobjc-arc -fapplication-extension -Wall -Wextra \
+  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
   ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -e _NSExtensionMain \
   -framework Foundation \
