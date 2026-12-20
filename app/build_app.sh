@@ -46,6 +46,7 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
   ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -framework Cocoa \
+  -framework CoreBluetooth \
   -framework CoreServices \
   -framework AVFoundation \
   -framework AudioToolbox \

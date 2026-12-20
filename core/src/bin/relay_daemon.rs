@@ -112,6 +112,7 @@ enum DaemonCommand {
         enabled: bool,
     },
     UpdateKeyboxNow,
+    ProbeFirewall,
     TriggerAppcastSetup,
     ListApps,
     FetchIcons {
@@ -3843,6 +3844,23 @@ async fn main() {
                                     });
                                 }
                             }
+                        });
+                    }
+                    DaemonCommand::ProbeFirewall => {
+                        tokio::spawn(async move {
+                            // Bind ephemeral 0.0.0.0 TCP + UDP listeners briefly so macOS Application
+                            // Firewall presents its native "Allow incoming network connections" dialog
+                            // for `relay-daemon` right during onboarding instead of mid-AppCast.
+                            let tcp = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.ok();
+                            let udp = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.ok();
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            drop(tcp);
+                            drop(udp);
+                            emit_json(&DaemonEvent::ActionResult {
+                                action: "probe_firewall".into(),
+                                ok: true,
+                                message: "Firewall prompt triggered".into(),
+                            });
                         });
                     }
                     DaemonCommand::TriggerAppcastSetup => {
