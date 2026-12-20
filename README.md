@@ -89,7 +89,9 @@ open app/Relay.app
 <summary><strong>Attestation Keybox & DND Shortcuts Setup</strong></summary>
 
 - **Attestation Keybox (`keybox.xml`)**: Required for AppCast, DND Sync, and Universal Clipboard. Either import your own file via **Relay → Settings → Attestation Keybox → Import keybox.xml…**, click **Download Latest Keybox** / **Update Keybox Now**, or enable the optional **Auto-Update Keybox** toggle. When enabled, Relay polls Google's public passive CRL every 6 hours and only downloads a fresh keybox from `evoker.qzz.io` when none is installed, the current one is revoked, or it expires within 48 hours. Every candidate is re-verified locally (SHA-256 against the catalog, Google root chain, private-key match, expiry, live CRL serials), replaced atomically with a `keybox.xml.bak` backup, and never uploaded to Google. The setting is stored in `config.json` and is **off by default**.
-- **Do Not Disturb Sync**: Import the 3 included Shortcuts from [`shortcuts/`](shortcuts/) (`Relay DND On`, `Relay DND Off`, `Relay DND Status`) into macOS **Shortcuts.app** *(on non-English macOS, open `Relay DND On` and `Relay DND Off` once and re-select your localized Do Not Disturb Focus if Shortcuts displays it in English; `Relay DND Status` is language-independent)*. Relay watches macOS Focus via kernel `FSEvents` (0% idle CPU); optionally granting **Full Disk Access** to `Relay.app` lets Relay read `Assertions.json` directly in-process so `Relay DND Status` isn't even needed.
+- **Do Not Disturb Sync**:
+  - **Phone → Mac**: Import `Relay DND On` and `Relay DND Off` from [`shortcuts/`](shortcuts/) into macOS **Shortcuts.app** *(on non-English macOS, open each shortcut once and re-select your localized Do Not Disturb Focus if Shortcuts displays it in English)*.
+  - **Mac → Phone**: Grant **Full Disk Access** to `Relay.app` (guided during the Setup Assistant). Relay watches `~/Library/DoNotDisturb/DB` via kernel `FSEvents` and reads `Assertions.json` directly in-process with zero polling or Shortcut spawns.
 
 </details>
 

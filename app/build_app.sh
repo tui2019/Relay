@@ -62,6 +62,10 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   -framework VideoToolbox \
   -framework WebKit \
   "$SCRIPT_DIR/Relay.m" \
+  "$SCRIPT_DIR/RelayViews.m" \
+  "$SCRIPT_DIR/RelayPopover.m" \
+  "$SCRIPT_DIR/RelaySetupWizard.m" \
+  "$SCRIPT_DIR/RelayAppCast.m" \
   -o "$APP_DIR/Contents/MacOS/Relay"
 
 echo "4/5 Compiling native macOS FileProvider extension (Finder Locations sidebar)..."
