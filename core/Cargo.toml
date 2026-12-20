@@ -11,10 +11,6 @@ name = "relay_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "relay-cli"
-path = "src/main.rs"
-
-[[bin]]
 name = "relay-daemon"
 path = "src/bin/relay_daemon.rs"
 

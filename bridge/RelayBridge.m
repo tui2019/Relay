@@ -162,7 +162,7 @@ static NSData *dataFromHexString(NSString *hex) {
 
     NSData *presenceData = serviceData[self.presenceUUID];
     if (presenceData) {
-        // Matches `relay-cli` stdin JSON command schema directly.
+        // Matches `relay-daemon` BLE scanner JSON schema directly.
         emitJSON(@{
             @"cmd": @"ble_presence_adv",
             @"peripheral_id": pid,
