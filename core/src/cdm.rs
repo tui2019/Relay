@@ -17,6 +17,7 @@ use crate::continuity::{
 use crate::ukey2::{D2DConnectionContext, Ukey2Initiator, Ukey2Responder};
 use prost::Message;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -176,15 +177,17 @@ const CONTEXTUAL_MODES_DOC_ID: &str = "contextual_modes";
 const LOCAL_DND_NODE_ID: &str = "relay-mac-contextual-modes-node";
 const LOCAL_DATA_SYNC_METADATA_XML: &str = "<bundle>\n<pbundle_as_map name=\"cross_device_sync\">\n<boolean name=\"contextual_mode_sync_supported\" value=\"true\" />\n<boolean name=\"contextual_mode_sync_enabled\" value=\"true\" />\n<int name=\"contextual_modes_doc_schema_version\" value=\"1\" />\n</pbundle_as_map>\n</bundle>\n";
 
-/// Extract `manual_do_not_disturb/state` (`true` = active, `false` = inactive) from a Submerge `doc_update`.
-pub fn parse_submerge_dnd_state(doc_update: &[u8]) -> Option<(bool, Option<(String, u64)>)> {
+/// Extract `manual_do_not_disturb/state` (`true` = active, `false` = inactive) and the full
+/// version vector map `(node_id -> counter)` from a Submerge `doc_update`.
+pub fn parse_submerge_dnd_state(doc_update: &[u8]) -> Option<(bool, BTreeMap<String, u64>)> {
     let upd = SubmergeUpdate::decode(doc_update).ok()?;
-    let mut peer_vv: Option<(String, u64)> = None;
+    let mut vv_map: BTreeMap<String, u64> = BTreeMap::new();
     if let Some(ref tvv) = upd.target_vv {
         for (&idx, &cnt) in tvv.node_indices.iter().zip(tvv.counters.iter()) {
             if let Some(nid) = upd.node_ids.get(idx as usize) {
-                if nid != SCHEMA_NODE_CONTEXTUAL_MODES && nid != LOCAL_DND_NODE_ID {
-                    peer_vv = Some((nid.clone(), cnt));
+                let entry = vv_map.entry(nid.clone()).or_insert(0);
+                if cnt > *entry {
+                    *entry = cnt;
                 }
             }
         }
@@ -211,15 +214,17 @@ pub fn parse_submerge_dnd_state(doc_update: &[u8]) -> Option<(bool, Option<(Stri
         [0x01, b'0'] | [b'0'] => false,
         _ => return None,
     };
-    Some((active, peer_vv))
+    Some((active, vv_map))
 }
 
 /// Build a Submerge CRDT `doc_update` toggling `/manual_do_not_disturb/state` (`1` or `0`).
+/// `known_vv` carries the latest known counters for all nodes in the document (including any
+/// previous counter the phone remembers for `local_node_id` across reconnects/restarts).
 pub fn build_submerge_dnd_update(
     active: bool,
     local_node_id: &str,
     local_counter: u64,
-    peer_node: Option<(&str, u64)>,
+    known_vv: &BTreeMap<String, u64>,
     now_ms: u64,
 ) -> Vec<u8> {
     let mut node_ids = vec![SCHEMA_NODE_CONTEXTUAL_MODES.to_string()];
@@ -228,37 +233,42 @@ pub fn build_submerge_dnd_update(
     let mut target_indices = Vec::new();
     let mut target_counters = Vec::new();
 
-    if let Some((pid, pcnt)) = peer_node {
-        node_ids.push(pid.to_string());
-        let p_idx = 1u64;
-        let l_idx = 2u64;
-        node_ids.push(local_node_id.to_string());
-
-        target_indices.extend_from_slice(&[l_idx, p_idx, 0]);
-        target_counters.extend_from_slice(&[local_counter, pcnt, 1]);
-
-        if local_counter > 1 {
-            base_indices.extend_from_slice(&[l_idx, p_idx, 0]);
-            base_counters.extend_from_slice(&[local_counter - 1, pcnt, 1]);
-        } else {
-            base_indices.extend_from_slice(&[p_idx, 0]);
-            base_counters.extend_from_slice(&[pcnt, 1]);
+    // Add every remote peer node currently known in the document version vector
+    let mut peer_entries: Vec<(u64, u64)> = Vec::new();
+    for (nid, &cnt) in known_vv {
+        if nid == SCHEMA_NODE_CONTEXTUAL_MODES || nid == local_node_id || cnt == 0 {
+            continue;
         }
-    } else {
-        let l_idx = 1u64;
-        node_ids.push(local_node_id.to_string());
-        target_indices.extend_from_slice(&[l_idx, 0]);
-        target_counters.extend_from_slice(&[local_counter, 1]);
-        if local_counter > 1 {
-            base_indices.extend_from_slice(&[l_idx, 0]);
-            base_counters.extend_from_slice(&[local_counter - 1, 1]);
-        } else {
-            base_indices.push(0);
-            base_counters.push(1);
-        }
+        let idx = node_ids.len() as u64;
+        node_ids.push(nid.clone());
+        peer_entries.push((idx, cnt));
     }
 
-    let local_idx = (node_ids.len() - 1) as u64;
+    let local_idx = node_ids.len() as u64;
+    node_ids.push(local_node_id.to_string());
+
+    // Target VV: local_counter, all remote peers, schema=1
+    target_indices.push(local_idx);
+    target_counters.push(local_counter);
+    for &(idx, cnt) in &peer_entries {
+        target_indices.push(idx);
+        target_counters.push(cnt);
+    }
+    target_indices.push(0);
+    target_counters.push(1);
+
+    // Base VV: previous local counter (if > 0), all remote peers, schema=1
+    if local_counter > 1 {
+        base_indices.push(local_idx);
+        base_counters.push(local_counter - 1);
+    }
+    for &(idx, cnt) in &peer_entries {
+        base_indices.push(idx);
+        base_counters.push(cnt);
+    }
+    base_indices.push(0);
+    base_counters.push(1);
+
     let target_vv = SubmergeCompactVv {
         node_indices: target_indices,
         counters: target_counters,
@@ -446,7 +456,7 @@ pub struct CdmSecureChannel {
     last_sent_clip: Option<(EncodedClipDescription, String)>,
     cds_next_handle_id: i64,
     cds_instance_id: i64,
-    dnd_peer_node: Option<(String, u64)>,
+    dnd_known_vv: BTreeMap<String, u64>,
     dnd_local_counter: u64,
 }
 
@@ -464,7 +474,7 @@ impl CdmSecureChannel {
             last_sent_clip: None,
             cds_next_handle_id: 1,
             cds_instance_id: (rand::random::<u32>() as i64) | 1,
-            dnd_peer_node: None,
+            dnd_known_vv: BTreeMap::new(),
             dnd_local_counter: 0,
         }
     }
@@ -490,7 +500,7 @@ impl CdmSecureChannel {
             last_sent_clip: None,
             cds_next_handle_id: 1,
             cds_instance_id: (rand::random::<u32>() as i64) | 1,
-            dnd_peer_node: None,
+            dnd_known_vv: BTreeMap::new(),
             dnd_local_counter: 0,
         }
     }
@@ -568,18 +578,23 @@ impl CdmSecureChannel {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // Ensure our local counter strictly exceeds whatever the phone already remembers
+        // for LOCAL_DND_NODE_ID across reconnects/restarts.
+        if let Some(&known_local) = self.dnd_known_vv.get(LOCAL_DND_NODE_ID) {
+            if known_local > self.dnd_local_counter {
+                self.dnd_local_counter = known_local;
+            }
+        }
         self.dnd_local_counter += 1;
-        let peer_ref = self
-            .dnd_peer_node
-            .as_ref()
-            .map(|(id, cnt)| (id.as_str(), *cnt));
         let doc_update = build_submerge_dnd_update(
             active,
             LOCAL_DND_NODE_ID,
             self.dnd_local_counter,
-            peer_ref,
+            &self.dnd_known_vv,
             now_ms,
         );
+        self.dnd_known_vv
+            .insert(LOCAL_DND_NODE_ID.to_string(), self.dnd_local_counter);
         let nm = CrossDeviceNetworkMessage {
             doc_id: CONTEXTUAL_MODES_DOC_ID.to_string(),
             sender_node_id: LOCAL_DND_NODE_ID.to_string(),
@@ -1078,21 +1093,17 @@ impl CdmSecureChannel {
                     for m in &batch.messages {
                         if m.network_id == "contextual_mode_sync" {
                             if let Ok(nm) = CrossDeviceNetworkMessage::decode(m.payload.as_slice()) {
-                                // Track peer's version vector from initial handshake or updates
+                                // Track full version vector (including any prior counter for our own
+                                // LOCAL_DND_NODE_ID so reconnects never send stale counter=1 updates).
                                 if !nm.doc_version.is_empty() {
                                     if let Ok(vv) = SubmergeVersionVector::decode(nm.doc_version.as_slice()) {
                                         for e in &vv.entries {
-                                            if e.node_id != SCHEMA_NODE_CONTEXTUAL_MODES
-                                                && e.node_id != LOCAL_DND_NODE_ID
-                                            {
-                                                let prev = self
-                                                    .dnd_peer_node
-                                                    .as_ref()
-                                                    .map(|(_, c)| *c)
-                                                    .unwrap_or(0);
-                                                if e.counter >= prev {
-                                                    self.dnd_peer_node = Some((e.node_id.clone(), e.counter));
-                                                }
+                                            let entry = self.dnd_known_vv.entry(e.node_id.clone()).or_insert(0);
+                                            if e.counter > *entry {
+                                                *entry = e.counter;
+                                            }
+                                            if e.node_id == LOCAL_DND_NODE_ID && e.counter > self.dnd_local_counter {
+                                                self.dnd_local_counter = e.counter;
                                             }
                                         }
                                     }
@@ -1129,15 +1140,14 @@ impl CdmSecureChannel {
                                     }
                                 }
                                 if !nm.doc_update.is_empty() {
-                                    if let Some((active, peer_vv)) = parse_submerge_dnd_state(&nm.doc_update) {
-                                        if let Some((pid, cnt)) = peer_vv {
-                                            let prev = self
-                                                .dnd_peer_node
-                                                .as_ref()
-                                                .map(|(_, c)| *c)
-                                                .unwrap_or(0);
-                                            if cnt >= prev {
-                                                self.dnd_peer_node = Some((pid, cnt));
+                                    if let Some((active, vv_map)) = parse_submerge_dnd_state(&nm.doc_update) {
+                                        for (nid, cnt) in vv_map {
+                                            let entry = self.dnd_known_vv.entry(nid.clone()).or_insert(0);
+                                            if cnt > *entry {
+                                                *entry = cnt;
+                                            }
+                                            if nid == LOCAL_DND_NODE_ID && cnt > self.dnd_local_counter {
+                                                self.dnd_local_counter = cnt;
                                             }
                                         }
                                         events.push(CdmEvent::DndStateReceived { active });
@@ -1396,36 +1406,58 @@ mod tests {
         let (on_state, on_vv) = parse_submerge_dnd_state(&live_dnd_on).unwrap();
         assert!(on_state);
         assert_eq!(
-            on_vv,
-            Some(("52c1e892-db3b-4677-ab16-00ef65b8f2a3".to_string(), 16))
+            on_vv.get("52c1e892-db3b-4677-ab16-00ef65b8f2a3").copied(),
+            Some(16)
         );
 
         let (off_state, off_vv) = parse_submerge_dnd_state(&live_dnd_off).unwrap();
         assert!(!off_state);
         assert_eq!(
-            off_vv,
-            Some(("52c1e892-db3b-4677-ab16-00ef65b8f2a3".to_string(), 17))
+            off_vv.get("52c1e892-db3b-4677-ab16-00ef65b8f2a3").copied(),
+            Some(17)
         );
 
-        // Verify our Mac -> Phone Submerge encoder roundtrips cleanly
+        // Verify our Mac -> Phone Submerge encoder roundtrips cleanly and fast-forwards
+        // past prior local counters remembered by the phone across reconnects.
+        let mut known = off_vv.clone();
+        known.insert(LOCAL_DND_NODE_ID.to_string(), 12);
         let enc_on = build_submerge_dnd_update(
             true,
             LOCAL_DND_NODE_ID,
-            1,
-            Some(("52c1e892-db3b-4677-ab16-00ef65b8f2a3", 17)),
+            13,
+            &known,
             1_797_168_000_000,
         );
-        let (parsed_on, _) = parse_submerge_dnd_state(&enc_on).unwrap();
+        let (parsed_on, parsed_on_vv) = parse_submerge_dnd_state(&enc_on).unwrap();
         assert!(parsed_on);
+        assert_eq!(parsed_on_vv.get(LOCAL_DND_NODE_ID).copied(), Some(13));
+        assert_eq!(
+            parsed_on_vv.get("52c1e892-db3b-4677-ab16-00ef65b8f2a3").copied(),
+            Some(17)
+        );
+        let decoded_upd = SubmergeUpdate::decode(enc_on.as_slice()).unwrap();
+        let base_vv = decoded_upd.base_vv.unwrap();
+        let local_idx = decoded_upd
+            .node_ids
+            .iter()
+            .position(|n| n == LOCAL_DND_NODE_ID)
+            .unwrap() as u64;
+        let base_local_pos = base_vv
+            .node_indices
+            .iter()
+            .position(|&i| i == local_idx)
+            .unwrap();
+        assert_eq!(base_vv.counters[base_local_pos], 12);
 
         let enc_off = build_submerge_dnd_update(
             false,
             LOCAL_DND_NODE_ID,
-            2,
-            Some(("52c1e892-db3b-4677-ab16-00ef65b8f2a3", 17)),
+            14,
+            &parsed_on_vv,
             1_797_168_001_000,
         );
-        let (parsed_off, _) = parse_submerge_dnd_state(&enc_off).unwrap();
+        let (parsed_off, parsed_off_vv) = parse_submerge_dnd_state(&enc_off).unwrap();
         assert!(!parsed_off);
+        assert_eq!(parsed_off_vv.get(LOCAL_DND_NODE_ID).copied(), Some(14));
     }
 }

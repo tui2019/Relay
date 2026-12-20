@@ -1337,7 +1337,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
     refImg = [refImg imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium]];
     refreshBtn.image = refImg;
     refreshBtn.contentTintColor = [NSColor secondaryLabelColor];
-    refreshBtn.toolTip = @"Refresh Status";
+    refreshBtn.toolTip = @"Refresh Battery & Hotspot Status";
     refreshBtn.onClick = ^{ [weakSelf.app onRefreshStatus:nil]; };
     [refreshBtn refreshAppearance];
     self.refreshBtn = refreshBtn;
@@ -2166,17 +2166,14 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 
     // 1. CONNECTION
     NSMutableArray<NSView *> *connRows = [NSMutableArray array];
-    [connRows addObject:makeActionRow(@"arrow.clockwise", @"Refresh Status", NO, a.busyAction.length == 0, ^{
-        [weakSelf.app onRefreshStatus:nil];
-    })];
     [connRows addObject:makeActionRow(@"bolt.horizontal", @"Reconnect", NO, YES, ^{
         [weakSelf.app onReconnect:nil];
     })];
     [connRows addObject:makeActionRow(@"square.grid.2x2", @"Refresh App List", NO, a.appcastAvailable, ^{
         [weakSelf.app onRefreshAppList:nil];
     })];
-    if (a.deviceLinkConnected && a.keyboxLoaded) {
-        [connRows addObject:makeActionRow(@"iphone.badge.play", @"Trigger Phone Setup Flow…", NO, YES, ^{
+    if (a.deviceLinkConnected && a.keyboxLoaded && !a.keyboxExpired && !a.appcastAvailable) {
+        [connRows addObject:makeActionRow(@"iphone.badge.play", @"Enable App Streaming on Phone…", NO, YES, ^{
             [weakSelf.app onTriggerAppcastSetup:nil];
         })];
     }
@@ -2187,7 +2184,7 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
         NSMutableArray<NSView *> *devRows = [NSMutableArray array];
         BOOL isAuto = (a.preferredDevice.length == 0);
         NSString *autoSym = isAuto ? @"checkmark.circle.fill" : @"sparkles";
-        NSString *autoTitle = isAuto ? @"Automatic (Prefer Phone)" : @"Automatic (Prefer Phone)";
+        NSString *autoTitle = @"Automatic (Prefer Phone)";
         RelayHoverButton *autoBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
         autoBtn.cornerRadius = 6.0;
         [autoBtn configureIcon:autoSym
@@ -2947,14 +2944,28 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     self.lastPasteboardChangeCount = pb.changeCount;
     self.lastSyncedClipboardText = [pb stringForType:NSPasteboardTypeString] ?: @"";
-    __weak typeof(self) weakSelf = self;
-    self.clipboardPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.75
-                                                              repeats:YES
-                                                                block:^(NSTimer * _Nonnull t) {
-        (void)t;
-        [weakSelf pollLocalClipboard];
-    }];
-    self.clipboardPollTimer.tolerance = 0.35;
+    [self updateClipboardPollTimerState];
+}
+
+- (void)updateClipboardPollTimerState {
+    // Only poll NSPasteboard.changeCount while connected with a valid attestation keybox.
+    // macOS has no pasteboard-change notification; pausing when disconnected keeps idle timers at 0.
+    BOOL shouldPoll = (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired) || (self.appcastWindow != nil);
+    if (shouldPoll && !self.clipboardPollTimer) {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        self.lastPasteboardChangeCount = pb.changeCount;
+        __weak typeof(self) weakSelf = self;
+        self.clipboardPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                                  repeats:YES
+                                                                    block:^(NSTimer * _Nonnull t) {
+            (void)t;
+            [weakSelf pollLocalClipboard];
+        }];
+        self.clipboardPollTimer.tolerance = 0.5;
+    } else if (!shouldPoll && self.clipboardPollTimer) {
+        [self.clipboardPollTimer invalidate];
+        self.clipboardPollTimer = nil;
+    }
 }
 
 - (void)pollLocalClipboard {
@@ -3782,23 +3793,39 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
     }
 }
 
-- (NSView *)makeSetupHeroBadgeWithSymbol:(NSString *)symbolName tintColor:(NSColor *)tint {
-    NSView *badge = [[RelayFlippedView alloc] initWithFrame:NSMakeRect((540.0 - 78.0) / 2.0, 34, 78, 78)];
+- (NSView *)makeTintedIconBadgeWithFrame:(NSRect)frame
+                            cornerRadius:(CGFloat)radius
+                              borderWidth:(CGFloat)borderWidth
+                                   symbol:(NSString *)symbolName
+                                pointSize:(CGFloat)ptSize
+                                tintColor:(NSColor *)tint {
+    NSView *badge = [[RelayFlippedView alloc] initWithFrame:frame];
     badge.wantsLayer = YES;
-    badge.layer.cornerRadius = 20.0;
+    badge.layer.cornerRadius = radius;
     badge.layer.cornerCurve = kCACornerCurveContinuous;
     badge.layer.backgroundColor = [tint colorWithAlphaComponent:0.15].CGColor;
-    badge.layer.borderWidth = 1.0;
-    badge.layer.borderColor = [tint colorWithAlphaComponent:0.28].CGColor;
-
+    if (borderWidth > 0.0) {
+        badge.layer.borderWidth = borderWidth;
+        badge.layer.borderColor = [tint colorWithAlphaComponent:0.28].CGColor;
+    }
     NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:@""];
-    img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:36.0 weight:NSFontWeightMedium]];
-    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(13, 13, 52, 52)];
+    img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:NSFontWeightMedium]];
+    CGFloat inset = floor(MIN(frame.size.width, frame.size.height) * 0.18);
+    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(inset, inset, frame.size.width - inset * 2, frame.size.height - inset * 2)];
     iv.image = img;
     iv.imageScaling = NSImageScaleProportionallyDown;
     iv.contentTintColor = tint;
     [badge addSubview:iv];
     return badge;
+}
+
+- (NSView *)makeSetupHeroBadgeWithSymbol:(NSString *)symbolName tintColor:(NSColor *)tint {
+    return [self makeTintedIconBadgeWithFrame:NSMakeRect((540.0 - 78.0) / 2.0, 34, 78, 78)
+                                 cornerRadius:20.0
+                                  borderWidth:1.0
+                                       symbol:symbolName
+                                    pointSize:36.0
+                                    tintColor:tint];
 }
 
 - (NSView *)makeSetupCardAtY:(CGFloat)y height:(CGFloat)h {
@@ -3824,20 +3851,12 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                         actionPrimary:(BOOL)actionPrimary
                                action:(SEL)action {
     NSView *card = [self makeSetupCardAtY:y height:72.0];
-
-    NSView *iconBox = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(14, 17, 38, 38)];
-    iconBox.wantsLayer = YES;
-    iconBox.layer.cornerRadius = 10.0;
-    iconBox.layer.cornerCurve = kCACornerCurveContinuous;
-    iconBox.layer.backgroundColor = [iconColor colorWithAlphaComponent:0.15].CGColor;
-    NSImage *im = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@""];
-    im = [im imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17.0 weight:NSFontWeightMedium]];
-    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(7, 7, 24, 24)];
-    iv.image = im;
-    iv.imageScaling = NSImageScaleProportionallyDown;
-    iv.contentTintColor = iconColor;
-    [iconBox addSubview:iv];
-    [card addSubview:iconBox];
+    [card addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 17, 38, 38)
+                                           cornerRadius:10.0
+                                            borderWidth:0.0
+                                                 symbol:symbol
+                                              pointSize:17.0
+                                              tintColor:iconColor]];
 
     NSMutableAttributedString *titleAttr = [[NSMutableAttributedString alloc]
         initWithString:title
@@ -4127,19 +4146,12 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         }
         NSView *kbCard = [self makeSetupCardAtY:212 height:86.0];
         {
-            NSView *iconBox = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(14, 23, 40, 40)];
-            iconBox.wantsLayer = YES;
-            iconBox.layer.cornerRadius = 10.0;
-            iconBox.layer.cornerCurve = kCACornerCurveContinuous;
-            iconBox.layer.backgroundColor = [NSColor.systemBlueColor colorWithAlphaComponent:0.15].CGColor;
-            NSImage *im = [NSImage imageWithSystemSymbolName:@"key.fill" accessibilityDescription:@""];
-            im = [im imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:18.0 weight:NSFontWeightMedium]];
-            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 24, 24)];
-            iv.image = im;
-            iv.imageScaling = NSImageScaleProportionallyDown;
-            iv.contentTintColor = [NSColor systemBlueColor];
-            [iconBox addSubview:iv];
-            [kbCard addSubview:iconBox];
+            [kbCard addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 23, 40, 40)
+                                                     cornerRadius:10.0
+                                                      borderWidth:0.0
+                                                           symbol:@"key.fill"
+                                                        pointSize:18.0
+                                                        tintColor:[NSColor systemBlueColor]]];
 
             NSTextField *t = [NSTextField labelWithString:@"Auto-update Attestation Keybox"];
             t.frame = NSMakeRect(66, 15, 314, 18);
@@ -4164,19 +4176,12 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
 
         NSView *loginCard = [self makeSetupCardAtY:312 height:86.0];
         {
-            NSView *iconBox = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(14, 23, 40, 40)];
-            iconBox.wantsLayer = YES;
-            iconBox.layer.cornerRadius = 10.0;
-            iconBox.layer.cornerCurve = kCACornerCurveContinuous;
-            iconBox.layer.backgroundColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.15].CGColor;
-            NSImage *im = [NSImage imageWithSystemSymbolName:@"power.circle.fill" accessibilityDescription:@""];
-            im = [im imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:18.0 weight:NSFontWeightMedium]];
-            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 24, 24)];
-            iv.image = im;
-            iv.imageScaling = NSImageScaleProportionallyDown;
-            iv.contentTintColor = [NSColor systemGreenColor];
-            [iconBox addSubview:iv];
-            [loginCard addSubview:iconBox];
+            [loginCard addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 23, 40, 40)
+                                                        cornerRadius:10.0
+                                                         borderWidth:0.0
+                                                              symbol:@"power.circle.fill"
+                                                           pointSize:18.0
+                                                           tintColor:[NSColor systemGreenColor]]];
 
             NSTextField *t = [NSTextField labelWithString:@"Start Relay at Login"];
             t.frame = NSMakeRect(66, 15, 314, 18);
@@ -5627,6 +5632,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
 
             [self updateStatusIcon];
             [self updateAppCastHeaderTitle];
+            [self updateClipboardPollTimerState];
             [self refreshPopoverUI];
 
             if (self.signedIn) {
