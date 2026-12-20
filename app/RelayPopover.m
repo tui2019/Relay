@@ -932,6 +932,23 @@
         [weakSelf.app.statusPopover performClose:nil];
         [weakSelf.app showSetupWizardStartingAtPage:0];
     })];
+    if (!relayHasFullDiskAccess()) {
+        RelayHoverButton *fdaBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        fdaBtn.cornerRadius = 6.0;
+        [fdaBtn configureIcon:@"exclamationmark.triangle.fill"
+                    iconColor:[NSColor systemOrangeColor]
+                     iconSize:11.5
+                        title:@"Grant Full Disk Access (Mac → Phone DND)"
+                   titleColor:[NSColor systemOrangeColor]
+                     fontSize:11.5
+                       weight:NSFontWeightMedium
+                     centered:NO];
+        fdaBtn.onClick = ^{
+            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"];
+            if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+        };
+        [genRows addObject:fdaBtn];
+    }
     addSection(@"GENERAL", genRows);
 
     // 1. CONNECTION

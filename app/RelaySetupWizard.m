@@ -4,7 +4,7 @@
 
 #pragma mark - Setup Assistant Wizard
 
-static BOOL relayHasFullDiskAccess(void) {
+BOOL relayHasFullDiskAccess(void) {
     NSString *assertions = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/DoNotDisturb/DB/Assertions.json"];
     int fd = open(assertions.fileSystemRepresentation, O_RDONLY);
     if (fd >= 0) {

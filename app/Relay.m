@@ -121,7 +121,7 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
         }
     }
     if (assertionsChanged) {
-        [app pollMacFocusStatus];
+        [app pollMacFocusStatusFromEvent:YES];
     }
 }
 
@@ -178,27 +178,33 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
     });
 }
 
-- (void)handleObservedMacFocus:(BOOL)isFocused {
+- (void)handleObservedMacFocus:(BOOL)isFocused fromFSEvent:(BOOL)fromFSEvent {
     // Never let a read overwrite lastKnownMacFocused while a remote DND toggle is settling.
     if (CFAbsoluteTimeGetCurrent() < self.suppressMacFocusSyncUntil) return;
     if (self.lastKnownMacFocused == nil) {
         self.lastKnownMacFocused = @(isFocused);
+        if (!fromFSEvent) return;
+    } else if (isFocused == [self.lastKnownMacFocused boolValue]) {
         return;
+    } else {
+        self.lastKnownMacFocused = @(isFocused);
     }
-    if (isFocused == [self.lastKnownMacFocused boolValue]) return;
-    self.lastKnownMacFocused = @(isFocused);
     if (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired) {
         [self sendDaemonCommand:@{@"cmd": @"send_dnd", @"active": @(isFocused)}];
     }
 }
 
 - (void)pollMacFocusStatus {
+    [self pollMacFocusStatusFromEvent:NO];
+}
+
+- (void)pollMacFocusStatusFromEvent:(BOOL)fromFSEvent {
     if (!self.deviceLinkConnected || !self.keyboxLoaded || self.keyboxExpired) return;
     if (CFAbsoluteTimeGetCurrent() < self.suppressMacFocusSyncUntil) return;
 
     BOOL directFocused = NO;
     if (readMacFocusDirectlyFromAssertionsJson(&directFocused)) {
-        [self handleObservedMacFocus:directFocused];
+        [self handleObservedMacFocus:directFocused fromFSEvent:fromFSEvent];
     }
 }
 

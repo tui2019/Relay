@@ -185,19 +185,23 @@ ${ICON_PLIST_ENTRY}
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Relay uses Bluetooth LE to discover and connect to your Android phone.</string>
-    <key>NSFocusStatusUsageDescription</key>
-    <string>Relay reads your Focus status to sync Do Not Disturb with your Android phone.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Relay uses your local Wi-Fi network for Notification Sync and Finder file access.</string>
 </dict>
 </plist>
 PLIST
 
-echo "5/5 Signing helpers, FileProvider extension, and Relay.app..."
-codesign --force --sign - --identifier com.relay.mac.daemon "$APP_DIR/Contents/Resources/relay-daemon"
-codesign --force --sign - --identifier com.relay.mac.bridge "$APP_DIR/Contents/Resources/RelayBridge"
-codesign --force --sign - --entitlements "$SCRIPT_DIR/RelayFileProvider.entitlements" "$APPEX_DIR"
-codesign --force --sign - "$APP_DIR"
+SIGN_IDENTITY="${RELAY_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"Relay Local Dev"'; then
+    SIGN_IDENTITY="Relay Local Dev"
+fi
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+
+echo "5/5 Signing helpers, FileProvider extension, and Relay.app (identity: $SIGN_IDENTITY)..."
+codesign --force --sign "$SIGN_IDENTITY" --identifier com.relay.mac.daemon "$APP_DIR/Contents/Resources/relay-daemon"
+codesign --force --sign "$SIGN_IDENTITY" --identifier com.relay.mac.bridge "$APP_DIR/Contents/Resources/RelayBridge"
+codesign --force --sign "$SIGN_IDENTITY" --entitlements "$SCRIPT_DIR/RelayFileProvider.entitlements" "$APPEX_DIR"
+codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built $APP_DIR successfully!"

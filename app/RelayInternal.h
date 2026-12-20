@@ -310,8 +310,12 @@ enum {
 - (void)refreshPopoverUI;
 - (void)onTogglePopover:(id)sender;
 - (void)pollLocalClipboard;
+- (void)pollMacFocusStatus;
+- (void)pollMacFocusStatusFromEvent:(BOOL)fromFSEvent;
 - (void)requestNotificationAuthorizationIfNeeded;
 @end
+
+BOOL relayHasFullDiskAccess(void);
 
 @interface RelayApp (SetupWizard) <CBCentralManagerDelegate, WKNavigationDelegate>
 - (void)enableDaemonBleNow;
