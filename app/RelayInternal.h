@@ -267,6 +267,8 @@ enum {
 @property (nonatomic, assign) FSEventStreamRef focusFSEventStream;
 @property (nonatomic, strong) NSNumber *lastKnownMacFocused;
 @property (nonatomic, assign) NSTimeInterval suppressMacFocusSyncUntil;
+@property (nonatomic, assign) NSUInteger remoteDndApplySeq;
+@property (nonatomic, strong) dispatch_queue_t dndShortcutQueue;
 @property (nonatomic, assign) BOOL dndShortcutsChecked;
 @property (nonatomic, assign) BOOL hasRelayDndOnShortcut;
 @property (nonatomic, assign) BOOL hasRelayDndOffShortcut;

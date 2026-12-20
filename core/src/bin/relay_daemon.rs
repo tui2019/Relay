@@ -733,11 +733,11 @@ async fn main() {
                                     });
                                 }
                             }
-                            emit_json(&DaemonEvent::ActionResult {
-                                action: "probe_firewall".into(),
-                                ok: tcp.is_some() || udp.is_some(),
-                                message: "Firewall prompt triggered".into(),
-                            });
+                            log_msg(format!(
+                                "Firewall probe listening on {bind_ip} (tcp={} udp={})",
+                                tcp.is_some(),
+                                udp.is_some()
+                            ));
                             tokio::time::sleep(Duration::from_secs(30)).await;
                             drop(tcp);
                             drop(udp);

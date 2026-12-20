@@ -129,6 +129,7 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
     // Pure kernel event-driven Focus/DND sync using FSEventStream on ~/Library/DoNotDisturb/DB.
     // 0 timers, 0 wakeups/sec, 0.0% idle CPU & battery impact; reads Assertions.json directly
     // in-process when Full Disk Access is granted.
+    self.dndShortcutQueue = dispatch_queue_create("com.relay.mac.dndShortcut", DISPATCH_QUEUE_SERIAL);
     NSString *dndDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/DoNotDisturb/DB"];
     FSEventStreamContext ctx = {0, (__bridge void *)self, NULL, NULL, NULL};
     FSEventStreamRef stream = FSEventStreamCreate(
@@ -201,8 +202,9 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
     }
 }
 
-- (void)runDndShortcutNamed:(NSString *)shortcutName {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+- (void)runDndShortcutNamed:(NSString *)shortcutName completion:(void (^)(void))completion {
+    dispatch_queue_t q = self.dndShortcutQueue ?: dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_async(q, ^{
         NSTask *t = [[NSTask alloc] init];
         t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/shortcuts"];
         t.arguments = @[@"run", shortcutName];
@@ -211,15 +213,44 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
         if ([t launchAndReturnError:nil]) {
             [t waitUntilExit];
         }
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
     });
 }
 
+- (void)executeRemoteDndShortcutForActive:(BOOL)active {
+    NSString *shortcutName = active ? @"Relay DND On" : @"Relay DND Off";
+    NSUInteger seq = ++self.remoteDndApplySeq;
+    // Safety cap while shortcut runs; cleared shortly after NSTask exits so fast
+    // follow-up Mac toggles are never dropped.
+    self.suppressMacFocusSyncUntil = CFAbsoluteTimeGetCurrent() + 5.0;
+    self.lastKnownMacFocused = @(active);
+    __weak typeof(self) weakSelf = self;
+    [self runDndShortcutNamed:shortcutName completion:^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            RelayApp *s = weakSelf;
+            if (!s || s.isTerminating) return;
+            if (s.remoteDndApplySeq != seq) return;
+            s.suppressMacFocusSyncUntil = 0;
+            // Re-read real Assertions.json in case the user toggled Focus while the shortcut was settling.
+            [s pollMacFocusStatus];
+        });
+    }];
+}
+
 - (void)applyRemoteDndStateToMac:(BOOL)active {
-    // Skip redundant write if Mac already matches this state
+    // Seed baseline from Assertions.json if we haven't read it yet, avoiding a redundant shortcut run on connect.
+    if (self.lastKnownMacFocused == nil) {
+        BOOL directFocused = NO;
+        if (readMacFocusDirectlyFromAssertionsJson(&directFocused)) {
+            self.lastKnownMacFocused = @(directFocused);
+        }
+    }
+    // Skip redundant write if Mac already matches this state.
     if (self.lastKnownMacFocused != nil && [self.lastKnownMacFocused boolValue] == active) {
         return;
     }
-    NSString *shortcutName = active ? @"Relay DND On" : @"Relay DND Off";
     BOOL available = active ? self.hasRelayDndOnShortcut : self.hasRelayDndOffShortcut;
     if (!available) {
         __weak typeof(self) weakSelf = self;
@@ -229,15 +260,11 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
             BOOL nowAvailable = active ? s.hasRelayDndOnShortcut : s.hasRelayDndOffShortcut;
             if (!nowAvailable) return;
             if (s.lastKnownMacFocused != nil && [s.lastKnownMacFocused boolValue] == active) return;
-            s.suppressMacFocusSyncUntil = CFAbsoluteTimeGetCurrent() + 4.5;
-            s.lastKnownMacFocused = @(active);
-            [s runDndShortcutNamed:shortcutName];
+            [s executeRemoteDndShortcutForActive:active];
         }];
         return;
     }
-    self.suppressMacFocusSyncUntil = CFAbsoluteTimeGetCurrent() + 4.5;
-    self.lastKnownMacFocused = @(active);
-    [self runDndShortcutNamed:shortcutName];
+    [self executeRemoteDndShortcutForActive:active];
 }
 
 - (void)setupPowerAndNetworkObservers {
