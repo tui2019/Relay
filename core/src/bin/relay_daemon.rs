@@ -112,7 +112,9 @@ enum DaemonCommand {
         enabled: bool,
     },
     UpdateKeyboxNow,
+    EnableBle,
     ProbeFirewall,
+    StopFirewallProbe,
     TriggerAppcastSetup,
     ListApps,
     FetchIcons {
@@ -3225,6 +3227,10 @@ async fn main() {
         .windows(2)
         .find(|w| w[0] == "--keybox")
         .map(|w| PathBuf::from(&w[1]));
+    let defer_ble = args.iter().any(|a| a == "--defer-ble");
+    let ble_enabled = Arc::new(AtomicBool::new(!defer_ble));
+    let ble_enable_notify = Arc::new(tokio::sync::Notify::new());
+    let fw_probe_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
 
     let account_path = data_dir.join("account.json");
     let synced_creds_path = data_dir.join("credentials.json");
@@ -3526,6 +3532,8 @@ async fn main() {
         let cancel_dl_tx = cancel_dl_tx.clone();
         let dl_connected = dl_connected.clone();
         let just_joined_hotspot = just_joined_hotspot.clone();
+        let ble_enabled = ble_enabled.clone();
+        let ble_enable_notify = ble_enable_notify.clone();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -3846,22 +3854,54 @@ async fn main() {
                             }
                         });
                     }
+                    DaemonCommand::EnableBle => {
+                        if !ble_enabled.swap(true, Ordering::SeqCst) {
+                            log_msg("Bluetooth authorized; enabling BLE discovery");
+                            ble_enable_notify.notify_waiters();
+                        }
+                    }
                     DaemonCommand::ProbeFirewall => {
-                        tokio::spawn(async move {
-                            // Bind ephemeral 0.0.0.0 TCP + UDP listeners briefly so macOS Application
-                            // Firewall presents its native "Allow incoming network connections" dialog
-                            // for `relay-daemon` right during onboarding instead of mid-AppCast.
-                            let tcp = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.ok();
-                            let udp = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.ok();
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                            drop(tcp);
-                            drop(udp);
+                        let fw_slot = fw_probe_task.clone();
+                        let mut guard = fw_slot.lock().await;
+                        if let Some(prev) = guard.take() {
+                            prev.abort();
+                        }
+                        let handle = tokio::spawn(async move {
+                            // Bind real non-loopback TCP + UDP sockets (matching AppCast's LAN bind)
+                            // and hold them open for up to 30s (or until StopFirewallProbe) so macOS
+                            // Application Firewall presents and keeps its native "Allow incoming
+                            // network connections" dialog on screen until the user clicks Allow.
+                            let bind_ip = local_lan_ipv4(None);
+                            let tcp = tokio::net::TcpListener::bind((bind_ip, 0)).await.ok();
+                            let udp = tokio::net::UdpSocket::bind((bind_ip, 0)).await.ok();
+                            if let Some(ref listener) = tcp {
+                                if let Ok(addr) = listener.local_addr() {
+                                    // Trigger an actual incoming connect to the non-loopback address
+                                    // so ALF evaluates the process even if listen() alone is deferred.
+                                    tokio::spawn(async move {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            tokio::net::TcpStream::connect(addr),
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
                             emit_json(&DaemonEvent::ActionResult {
                                 action: "probe_firewall".into(),
-                                ok: true,
+                                ok: tcp.is_some() || udp.is_some(),
                                 message: "Firewall prompt triggered".into(),
                             });
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            drop(tcp);
+                            drop(udp);
                         });
+                        *guard = Some(handle);
+                    }
+                    DaemonCommand::StopFirewallProbe => {
+                        if let Some(prev) = fw_probe_task.lock().await.take() {
+                            prev.abort();
+                        }
                     }
                     DaemonCommand::TriggerAppcastSetup => {
                         let (tx, rx) = oneshot::channel();
@@ -4769,9 +4809,13 @@ async fn main() {
         });
     }
 
-    // Main connection supervisor loop (wait for keys -> scan -> optional tether probe -> DeviceLink Wi-Fi LAN)
+    // Main connection supervisor loop (wait for BLE auth & keys -> scan -> optional tether probe -> DeviceLink Wi-Fi LAN)
     let mut dl_fail_streak: u32 = 0;
     loop {
+        if !ble_enabled.load(Ordering::SeqCst) {
+            ble_enable_notify.notified().await;
+            continue;
+        }
         let keys = derived_keys.read().await.clone();
         if keys.is_empty() {
             let _ = tokio::time::timeout(Duration::from_secs(5), cancel_dl_rx.recv()).await;

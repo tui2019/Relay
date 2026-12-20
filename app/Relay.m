@@ -7,6 +7,7 @@
 #import <FileProvider/FileProvider.h>
 #import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
@@ -1048,6 +1049,8 @@ static BOOL readExactFd(int fd, uint8_t *dst, size_t len) {
 @property (nonatomic, assign) BOOL setupFirewallCheckInFlight;
 @property (nonatomic, assign) BOOL setupAutoCheckedOnLaunch;
 @property (nonatomic, assign) BOOL setupSignInPending;
+@property (nonatomic, assign) BOOL daemonBleEnabled;
+@property (nonatomic, assign) BOOL notifAuthRequested;
 
 // Native Google Sign-In WKWebView window (non-persistent store, native macOS Safari UA)
 @property (nonatomic, strong) NSWindow *loginWindow;
@@ -2551,30 +2554,39 @@ static void relayAudioQueueOutputCallback(void *inUserData, AudioQueueRef inAQ, 
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
-    [self setupNotificationCenter];
+    NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL forceSetup = [args containsObject:@"--setup"];
+    NSNumber *resumePage = [defaults objectForKey:kSetupResumePageDefaultsKey];
+    NSString *acctPath = [relayDataDirPath() stringByAppendingPathComponent:@"account.json"];
+    BOOL hasAccount = [[NSFileManager defaultManager] fileExistsAtPath:acctPath];
+    BOOL completed = [defaults boolForKey:kSetupCompletedDefaultsKey];
+    BOOL launchSetup = forceSetup || (resumePage != nil) || (!completed && !hasAccount);
+    if (!completed && hasAccount && !forceSetup && resumePage == nil) {
+        [defaults setBool:YES forKey:kSetupCompletedDefaultsKey];
+    }
+
+    // Never fire unsolicited system permission dialogs (Notifications / Bluetooth) before the
+    // Setup Assistant appears; in Setup Mode, each permission is requested only when the user clicks Allow.
+    [self setupNotificationCenterRequestAuth:!launchSetup];
     [self setupStatusItem];
     [self registerFileProviderDomain];
     [self startUniversalClipboardSync];
     [self startFocusDndSync];
     [self setupPowerAndNetworkObservers];
-    [self startDaemon];
 
-    NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    BOOL forceSetup = [args containsObject:@"--setup"];
-    NSNumber *resumePage = [defaults objectForKey:kSetupResumePageDefaultsKey];
-    if (forceSetup) {
-        self.setupAutoCheckedOnLaunch = YES;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self showSetupWizardStartingAtPage:0];
-        });
-    } else if (resumePage != nil) {
-        self.setupAutoCheckedOnLaunch = YES;
-        NSInteger p = [resumePage integerValue];
-        if (p < 0 || p > 2) p = 0;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self showSetupWizardStartingAtPage:p];
-        });
+    BOOL bleAuthorized = ([CBManager authorization] == CBManagerAuthorizationAllowedAlways);
+    BOOL deferBle = launchSetup && !bleAuthorized;
+    [self startDaemonDeferBle:deferBle];
+
+    self.setupAutoCheckedOnLaunch = YES;
+    if (launchSetup) {
+        NSInteger startPage = 0;
+        if (!forceSetup && resumePage != nil) {
+            startPage = [resumePage integerValue];
+            if (startPage < 0 || startPage > 2) startPage = 0;
+        }
+        [self showSetupWizardStartingAtPage:startPage];
     }
 }
 
@@ -3169,7 +3181,7 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
 
 #pragma mark - Native macOS Notification Center
 
-- (void)setupNotificationCenter {
+- (void)setupNotificationCenterRequestAuth:(BOOL)requestAuth {
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     center.delegate = self;
 
@@ -3198,6 +3210,15 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
                                                options:UNNotificationCategoryOptionCustomDismissAction];
 
     [center setNotificationCategories:[NSSet setWithObjects:defaultCat, replyCat, nil]];
+    if (requestAuth) {
+        [self requestNotificationAuthorizationIfNeeded];
+    }
+}
+
+- (void)requestNotificationAuthorizationIfNeeded {
+    if (self.notifAuthRequested) return;
+    self.notifAuthRequested = YES;
+    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
                           completionHandler:^(BOOL granted, NSError * _Nullable error) {
                               (void)granted;
@@ -3509,35 +3530,64 @@ static NSString *relayDaemonExecutablePath(void) {
     return @"./core/target/release/relay-daemon";
 }
 
-static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) {
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:execPath];
-    task.arguments = args;
-    NSPipe *outPipe = [NSPipe pipe];
-    NSPipe *errPipe = [NSPipe pipe];
-    task.standardOutput = outPipe;
-    task.standardError = errPipe;
-    NSError *err = nil;
-    if (![task launchAndReturnError:&err]) {
-        return @"";
+/// Verify macOS Application Firewall permission against the EXACT current code signature / CDHash
+/// of `relay-daemon` in `/Library/Preferences/com.apple.alf.plist` using Security.framework.
+/// Note: `socketfilterfw --getappblocked <path>` only checks the file path and falsely reports
+/// "permitted" after an app update changes an ad-hoc binary's CDHash; evaluating `reqdata` via
+/// `SecStaticCodeCheckValidity` matches what macOS's actual firewall kernel check enforces.
+static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath) {
+    NSDictionary *alf = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/com.apple.alf.plist"];
+    if (![alf isKindOfClass:[NSDictionary class]]) {
+        return RelayFirewallUnknown;
     }
-    NSData *outData = [outPipe.fileHandleForReading readDataToEndOfFile];
-    NSData *errData = [errPipe.fileHandleForReading readDataToEndOfFile];
-    [task waitUntilExit];
-    NSMutableString *combined = [NSMutableString string];
-    if (outData.length > 0) {
-        NSString *s = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
-        if (s) [combined appendString:s];
+    NSInteger globalState = [alf[@"globalstate"] integerValue];
+    if (globalState == 0) {
+        return RelayFirewallOff;
     }
-    if (errData.length > 0) {
-        NSString *s = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
-        if (s) [combined appendString:s];
+    if (globalState >= 2) {
+        return RelayFirewallBlocked;
     }
-    return combined;
+
+    NSURL *binURL = [NSURL fileURLWithPath:daemonPath];
+    SecStaticCodeRef staticCode = NULL;
+    if (SecStaticCodeCreateWithPath((__bridge CFURLRef)binURL, kSecCSDefaultFlags, &staticCode) != errSecSuccess || !staticCode) {
+        return RelayFirewallNotPrompted;
+    }
+
+    RelayFirewallState result = RelayFirewallNotPrompted;
+    NSArray *apps = alf[@"applications"];
+    if ([apps isKindOfClass:[NSArray class]]) {
+        for (id entry in apps) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSData *reqData = entry[@"reqdata"];
+            if (![reqData isKindOfClass:[NSData class]] || reqData.length == 0) continue;
+            SecRequirementRef req = NULL;
+            if (SecRequirementCreateWithData((__bridge CFDataRef)reqData, kSecCSDefaultFlags, &req) == errSecSuccess && req) {
+                OSStatus match = SecStaticCodeCheckValidity(staticCode, kSecCSDefaultFlags, req);
+                CFRelease(req);
+                if (match == errSecSuccess) {
+                    NSInteger st = [entry[@"state"] integerValue];
+                    result = (st == 0) ? RelayFirewallAllowed : RelayFirewallBlocked;
+                    break;
+                }
+            }
+        }
+    }
+    CFRelease(staticCode);
+    return result;
+}
+
+- (void)enableDaemonBleNow {
+    if (self.daemonBleEnabled) return;
+    self.daemonBleEnabled = YES;
+    [self sendDaemonCommand:@{@"cmd": @"enable_ble"}];
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
     (void)central;
+    if ([CBManager authorization] == CBManagerAuthorizationAllowedAlways) {
+        [self enableDaemonBleNow];
+    }
     if (self.setupWindow && self.setupPageIndex == 0) {
         [self refreshSetupWizardUI];
     }
@@ -3549,29 +3599,17 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
     NSString *daemonPath = relayDaemonExecutablePath();
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSString *fwBin = @"/usr/libexec/ApplicationFirewall/socketfilterfw";
-        RelayFirewallState nextState = RelayFirewallOff;
-        if ([[NSFileManager defaultManager] isExecutableFileAtPath:fwBin]) {
-            NSString *globalOut = [runHelperStdout(fwBin, @[@"--getglobalstate"]) lowercaseString];
-            if ([globalOut containsString:@"state = 0"] || [globalOut containsString:@"disabled"]) {
-                nextState = RelayFirewallOff;
-            } else {
-                NSString *appOut = [runHelperStdout(fwBin, @[@"--getappblocked", daemonPath]) lowercaseString];
-                if ([appOut containsString:@"permitted"]) {
-                    nextState = RelayFirewallAllowed;
-                } else if ([appOut containsString:@"blocked"]) {
-                    nextState = RelayFirewallBlocked;
-                } else {
-                    nextState = RelayFirewallNotPrompted;
-                }
-            }
-        }
+        RelayFirewallState nextState = checkDaemonFirewallStateDirectly(daemonPath);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             s.setupFirewallCheckInFlight = NO;
             BOOL changed = (s.setupFirewallState != nextState);
             s.setupFirewallState = nextState;
+            if ((nextState == RelayFirewallAllowed || nextState == RelayFirewallOff) && s.setupFirewallProbeSent) {
+                s.setupFirewallProbeSent = NO;
+                [s sendDaemonCommand:@{@"cmd": @"stop_firewall_probe"}];
+            }
             if (changed && s.setupWindow && s.setupPageIndex == 0) {
                 [s refreshSetupWizardUI];
             }
@@ -3580,6 +3618,9 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
 }
 
 - (void)refreshSetupPermissionsNow {
+    if ([CBManager authorization] == CBManagerAuthorizationAllowedAlways) {
+        [self enableDaemonBleNow];
+    }
     [self refreshFirewallStateAsync];
     if (self.setupWindow && self.setupPageIndex == 0) {
         [self refreshSetupWizardUI];
@@ -3702,6 +3743,10 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
     self.setupPermPollTimer = nil;
     self.setupBleRequester = nil;
     self.setupSignInPending = NO;
+    if (self.setupFirewallProbeSent) {
+        self.setupFirewallProbeSent = NO;
+        [self sendDaemonCommand:@{@"cmd": @"stop_firewall_probe"}];
+    }
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults removeObjectForKey:kSetupResumePageDefaultsKey];
@@ -3723,6 +3768,10 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
     if (!self.loginWindow && !self.appcastWindow) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     }
+
+    // Resume normal background discovery & notifications once setup closes
+    [self enableDaemonBleNow];
+    [self requestNotificationAuthorizationIfNeeded];
 
     if (openPopover) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -5407,6 +5456,12 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
 #pragma mark - Rust Daemon Bridge
 
 - (void)startDaemon {
+    BOOL deferBle = (self.setupWindow != nil && !self.daemonBleEnabled) ||
+                    ([CBManager authorization] != CBManagerAuthorizationAllowedAlways && self.setupWindow != nil);
+    [self startDaemonDeferBle:deferBle];
+}
+
+- (void)startDaemonDeferBle:(BOOL)deferBle {
     NSString *resDir = [[NSBundle mainBundle] resourcePath];
     NSString *daemonPath = [resDir stringByAppendingPathComponent:@"relay-daemon"];
     NSString *macBridgePath = [resDir stringByAppendingPathComponent:@"RelayBridge"];
@@ -5420,11 +5475,15 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
     }
 
     NSString *dataDir = relayDataDirPath();
-    NSArray<NSString *> *daemonArgs = @[
+    NSMutableArray<NSString *> *daemonArgs = [@[
         @"--data-dir", dataDir,
         @"--mac-bridge", macBridgePath,
         @"--webdav-port", @"48921"
-    ];
+    ] mutableCopy];
+    if (deferBle) {
+        [daemonArgs addObject:@"--defer-ble"];
+    }
+    self.daemonBleEnabled = !deferBle;
 
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:daemonPath];
@@ -5570,16 +5629,6 @@ static NSString *runHelperStdout(NSString *execPath, NSArray<NSString *> *args) 
             [self updateAppCastHeaderTitle];
             [self refreshPopoverUI];
 
-            if (!self.setupAutoCheckedOnLaunch) {
-                self.setupAutoCheckedOnLaunch = YES;
-                BOOL completed = [[NSUserDefaults standardUserDefaults] boolForKey:kSetupCompletedDefaultsKey];
-                if (!completed && !self.signedIn) {
-                    [self showSetupWizardStartingAtPage:0];
-                } else if (!completed && self.signedIn) {
-                    // Existing signed-in installation upgrading from pre-wizard version
-                    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kSetupCompletedDefaultsKey];
-                }
-            }
             if (self.signedIn) {
                 self.setupSignInPending = NO;
             }

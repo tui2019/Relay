@@ -55,6 +55,7 @@ clang -O2 -fobjc-arc -Wall -Wextra \
   -framework FileProvider \
   -framework Network \
   -framework QuartzCore \
+  -framework Security \
   -framework ServiceManagement \
   -framework UniformTypeIdentifiers \
   -framework UserNotifications \
@@ -188,7 +189,9 @@ ${ICON_PLIST_ENTRY}
 </plist>
 PLIST
 
-echo "5/5 Signing FileProvider extension and Relay.app..."
+echo "5/5 Signing helpers, FileProvider extension, and Relay.app..."
+codesign --force --sign - --identifier com.relay.mac.daemon "$APP_DIR/Contents/Resources/relay-daemon"
+codesign --force --sign - --identifier com.relay.mac.bridge "$APP_DIR/Contents/Resources/RelayBridge"
 codesign --force --sign - --entitlements "$SCRIPT_DIR/RelayFileProvider.entitlements" "$APPEX_DIR"
 codesign --force --sign - "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
