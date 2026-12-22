@@ -1104,6 +1104,17 @@
     }
     addSection(@"GOOGLE ACCOUNT", acctRows);
 
+    NSString *appVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (appVersion.length > 0) {
+        NSTextField *verLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"Relay %@", appVersion]];
+        verLbl.frame = NSMakeRect(cardX, y - 4, cardW, 14);
+        verLbl.alignment = NSTextAlignmentCenter;
+        verLbl.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
+        verLbl.textColor = [NSColor tertiaryLabelColor];
+        [self.settingsDocView addSubview:verLbl];
+        y += 20.0;
+    }
+
     CGFloat minH = self.settingsScrollView.bounds.size.height;
     self.settingsDocView.frame = NSMakeRect(0, 0, kPopoverWidth, MAX(minH, y));
 }
