@@ -308,7 +308,7 @@ impl SharedState {
             rssi: self.rssi,
             battery_percent: self.battery_percent,
             cell_provider: self.cell_provider.clone(),
-            hotspot_available: self.hotspot_available || self.instant_hotspot_flag,
+            hotspot_available: self.hotspot_available,
             hotspot_active: self.hotspot_active,
             hotspot_ssid: self.hotspot_ssid.clone(),
             wifi_share_available: self.wifi_share_available,

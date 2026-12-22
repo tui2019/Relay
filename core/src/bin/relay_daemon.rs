@@ -1657,6 +1657,7 @@ async fn main() {
 
     // Main connection supervisor loop (wait for BLE auth & keys -> scan -> optional tether probe -> DeviceLink Wi-Fi LAN)
     let mut dl_fail_streak: u32 = 0;
+    let mut cellular_wait_streak: u32 = 0;
     loop {
         if !ble_enabled.load(Ordering::SeqCst) {
             ble_enable_notify.notified().await;
@@ -1678,6 +1679,7 @@ async fn main() {
                 _ = cancel_dl_rx.recv() => {
                     scan_cancelled = true;
                     dl_fail_streak = 0;
+                    cellular_wait_streak = 0;
                     None
                 }
             }
@@ -1823,7 +1825,7 @@ async fn main() {
 
         // Verified on Android phone logcat: GMS DTDI only upgrades over STA Wi-Fi LAN (`wlan0`),
         // never over cellular or SoftAP (`ap_br_wlan2`). When phone has no Wi-Fi STA connection,
-        // keep BLE 100% free so Start/Stop Instant Hotspot execute immediately!
+        // keep BLE free so Start/Stop Instant Hotspot execute immediately, backing off re-probes.
         let _ = just_joined_hotspot.swap(false, Ordering::Relaxed);
         if phone_on_cellular_only {
             {
@@ -1831,9 +1833,21 @@ async fn main() {
                 st.lan_connecting = false;
                 st.emit_status();
             }
-            let _ = tokio::time::timeout(Duration::from_secs(6), cancel_dl_rx.recv()).await;
+            cellular_wait_streak = cellular_wait_streak.saturating_add(1);
+            let wait_secs = match cellular_wait_streak {
+                1 => 10,
+                2 => 20,
+                _ => 30,
+            };
+            if tokio::time::timeout(Duration::from_secs(wait_secs), cancel_dl_rx.recv())
+                .await
+                .is_ok()
+            {
+                cellular_wait_streak = 0;
+            }
             continue;
         }
+        cellular_wait_streak = 0;
 
         // Now establish persistent DeviceLink over Wi-Fi LAN TCP (BLE is freed right after upgrade!)
         while cancel_dl_rx.try_recv().is_ok() {}

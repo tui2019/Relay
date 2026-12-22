@@ -99,7 +99,28 @@ pub struct InstantHotspotStatus {
     pub extra_id: Option<i64>,
 }
 
-/// `dhde.java`: DeviceStatus telemetry reported by the host phone in Instant Hotspot responses.
+/// `dhea` / `dheb`: Wi-Fi connection status inside `DeviceStatus.wifi_status` (tag 4).
+/// Verified from GMS `dhaa.java:42-81`: `0 = UNKNOWN, 1 = CONNECTED, 2 = NOT_CONNECTED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum WifiConnectionStatus {
+    Unknown = 0,
+    Connected = 1,
+    NotConnected = 2,
+}
+
+/// `dheb.java`: Wi-Fi connection telemetry nested inside `DeviceStatus` (`dhde.f`, tag 4).
+#[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+pub struct WifiStatus {
+    /// `dheb.c`: `0 = UNKNOWN`, `1 = CONNECTED`, `2 = NOT_CONNECTED`
+    #[prost(int32, optional, tag = "1")]
+    pub connection_status: Option<i32>,
+    /// `dheb.d`: Connected Wi-Fi SSID (often quote-wrapped by Android `WifiInfo`)
+    #[prost(string, optional, tag = "2")]
+    pub ssid: Option<String>,
+}
+
+/// `dhde.java` / `dhaa.java`: DeviceStatus telemetry reported by the host phone in Instant Hotspot responses.
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
 pub struct DeviceStatus {
     #[prost(int32, optional, tag = "1")]
@@ -108,15 +129,33 @@ pub struct DeviceStatus {
     pub cell_provider: Option<String>,
     #[prost(int32, optional, tag = "3")]
     pub connection_strength: Option<i32>,
-    #[prost(bytes = "vec", optional, tag = "4")]
-    pub wifi_status_raw: Option<Vec<u8>>,
+    /// `dhde.f`: nested `WifiStatus` (`dheb`) with Wi-Fi STA connection state and SSID
+    #[prost(message, optional, tag = "4")]
+    pub wifi_status: Option<WifiStatus>,
+    /// `dhde.g`: `ConnectivityManager.getRestrictBackgroundStatus() != DISABLED` (Data Saver)
     #[prost(bool, optional, tag = "5")]
-    pub is_wifi_connected: Option<bool>,
+    pub is_data_saver_enabled: Option<bool>,
     /// `dhde.h`: whether cellular data is available (checked by `dgzw.java` & `dhbc.java`)
     #[prost(bool, optional, tag = "6")]
     pub is_cell_data_available: Option<bool>,
     #[prost(string, optional, tag = "10")]
     pub device_name: Option<String>,
+    #[prost(bool, optional, tag = "11")]
+    pub is_charging: Option<bool>,
+    #[prost(bool, optional, tag = "12")]
+    pub notifications_enabled: Option<bool>,
+}
+
+impl DeviceStatus {
+    /// Returns `Some(true)` if the phone is connected to Wi-Fi STA (`dheb.c == 1`),
+    /// `Some(false)` if explicitly disconnected (`dheb.c == 2`), or `None` if unknown/absent.
+    pub fn is_wifi_connected(&self) -> Option<bool> {
+        match self.wifi_status.as_ref().and_then(|w| w.connection_status) {
+            Some(x) if x == WifiConnectionStatus::Connected as i32 => Some(true),
+            Some(x) if x == WifiConnectionStatus::NotConnected as i32 => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// Human-readable name for `ConnectTetheringResponse.response_code` (`dhdc.java` / `dgzw.java`).
@@ -171,11 +210,15 @@ pub struct ConnectTetheringResponse {
     pub instant_hotspot_status: Option<InstantHotspotStatus>,
 }
 
+/// `dhds.d` wire value for `WIFI_AVAILABLE` (verified from `dhbc.java:137`: `dhdsVar5.d = 3`,
+/// where GMS's 1-based helper `dhdr.a(3)` returns `4` in `dgvd.java:650`).
+pub const NEARBY_WIFI_STATUS_AVAILABLE: i32 = 3;
+
 /// `dhds.java`: Nearby Wi-Fi credential sharing status inside `TetherAvailabilityResponse` tag 4.
-/// Verified from `PrebuiltGmsCoreVic.apk` (`classes8.dex` `dhds.java`, `dgvd.java:205-235, 629-688`).
+/// Verified from `PrebuiltGmsCoreVic.apk` (`classes8.dex` `dhds.java`, `dhbc.java:65-165`, `dgvd.java:630-688`).
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
 pub struct NearbyWifiStatus {
-    /// `dhdr`: `4 = WIFI_AVAILABLE` (shareable PSK/SAE/Open Wi-Fi credentials present)
+    /// `dhds.d`: `1 = FEATURE_DISABLED`, `2 = WIFI_UNAVAILABLE`, `3 = WIFI_AVAILABLE`
     #[prost(int32, optional, tag = "1")]
     pub status_code: Option<i32>,
     /// `dhds.e`: Wi-Fi SSID (often quote-wrapped by Android `WifiInfo`)
@@ -332,5 +375,33 @@ mod tests {
             }
             _ => panic!("expected ConnectResponse"),
         }
+    }
+
+    #[test]
+    fn device_status_decodes_wifi_status_not_data_saver() {
+        let connected = DeviceStatus {
+            battery_percentage: Some(52),
+            wifi_status: Some(WifiStatus {
+                connection_status: Some(WifiConnectionStatus::Connected as i32),
+                ssid: Some("\"HomeWiFi\"".into()),
+            }),
+            is_data_saver_enabled: Some(false),
+            ..Default::default()
+        };
+        let decoded = DeviceStatus::decode(connected.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.is_wifi_connected(), Some(true));
+        assert_eq!(decoded.is_data_saver_enabled, Some(false));
+
+        let disconnected = DeviceStatus {
+            wifi_status: Some(WifiStatus {
+                connection_status: Some(WifiConnectionStatus::NotConnected as i32),
+                ssid: Some(String::new()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(disconnected.is_wifi_connected(), Some(false));
+
+        let unknown = DeviceStatus::default();
+        assert_eq!(unknown.is_wifi_connected(), None);
     }
 }

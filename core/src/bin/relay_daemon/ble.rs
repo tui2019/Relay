@@ -3,7 +3,7 @@ use prost::Message;
 use relay_core::hotspot::{
     build_availability_request, build_connect_tethering_request,
     build_disconnect_tethering_request, connect_response_code_name, decode_tether_envelope,
-    DecodedTetherMessage, DeviceStatus, InstantHotspotStatusCode,
+    DecodedTetherMessage, DeviceStatus, InstantHotspotStatusCode, NEARBY_WIFI_STATUS_AVAILABLE,
 };
 use relay_core::nearby_connections::{
     build_authentication_message, build_authentication_result, build_bytes_payload_frames,
@@ -829,31 +829,44 @@ pub(crate) async fn run_tether_ble(
                                 if let Some(ds_raw) = resp.device_status_raw {
                                     if let Ok(ds) = DeviceStatus::decode(ds_raw.as_slice()) {
                                         res.battery_percent = ds.battery_percentage;
-                                        res.cell_provider = ds.cell_provider;
-                                        res.is_wifi_connected = ds.is_wifi_connected;
+                                        res.cell_provider = ds.cell_provider.clone();
+                                        res.is_wifi_connected = ds.is_wifi_connected();
                                     }
                                 }
                                 if let Some(ihs) = resp.instant_hotspot_status {
-                                    if ihs.status_code
-                                        == Some(InstantHotspotStatusCode::HotspotActive as i32)
-                                    {
-                                        res.hotspot_active = true;
-                                        res.hotspot_available = true;
-                                        res.hotspot_ssid = ihs
-                                            .ssid
-                                            .map(|s| s.trim_matches('"').to_string())
-                                            .filter(|s| !s.is_empty());
+                                    match ihs.status_code {
+                                        Some(c) if c == InstantHotspotStatusCode::HotspotActive as i32 => {
+                                            res.hotspot_active = true;
+                                            res.hotspot_available = true;
+                                            res.hotspot_ssid = ihs
+                                                .ssid
+                                                .map(|s| s.trim_matches('"').to_string())
+                                                .filter(|s| !s.is_empty());
+                                        }
+                                        Some(c) if c == InstantHotspotStatusCode::HotspotAvailable as i32 => {
+                                            res.hotspot_available = true;
+                                        }
+                                        Some(c)
+                                            if c == InstantHotspotStatusCode::FeatureDisabled as i32
+                                                || c == InstantHotspotStatusCode::HotspotUnavailable as i32 =>
+                                        {
+                                            res.hotspot_available = false;
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 if let Some(ws) = resp.nearby_wifi_status {
-                                    if ws.status_code == Some(4) {
-                                        res.wifi_share_available = true;
-                                        res.wifi_share_ssid = ws
+                                    if ws.status_code == Some(NEARBY_WIFI_STATUS_AVAILABLE) {
+                                        let ssid = ws
                                             .ssid
                                             .map(|s| s.trim_matches('"').to_string())
                                             .filter(|s| !s.is_empty());
-                                        res.wifi_share_password =
-                                            ws.password.map(|s| s.trim_matches('"').to_string());
+                                        if ssid.is_some() {
+                                            res.wifi_share_available = true;
+                                            res.wifi_share_ssid = ssid;
+                                            res.wifi_share_password =
+                                                ws.password.map(|s| s.trim_matches('"').to_string());
+                                        }
                                     }
                                 }
                                 break;
@@ -862,8 +875,8 @@ pub(crate) async fn run_tether_ble(
                                 if let Some(ds_raw) = resp.device_status_raw {
                                     if let Ok(ds) = DeviceStatus::decode(ds_raw.as_slice()) {
                                         res.battery_percent = ds.battery_percentage;
-                                        res.cell_provider = ds.cell_provider;
-                                        res.is_wifi_connected = ds.is_wifi_connected;
+                                        res.cell_provider = ds.cell_provider.clone();
+                                        res.is_wifi_connected = ds.is_wifi_connected();
                                     }
                                 }
                                 let code = resp.response_code.unwrap_or(0);

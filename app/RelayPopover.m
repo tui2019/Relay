@@ -478,7 +478,7 @@
         }];
     }
 
-    if (a.wifiShareAvailable && a.wifiShareSsid.length > 0) {
+    if (!a.deviceLinkConnected && a.wifiShareAvailable && a.wifiShareSsid.length > 0) {
         [specs addObject:@{
             @"icon": @"wifi",
             @"title": a.wifiShareSsid,
