@@ -71,12 +71,6 @@ pub(crate) enum DaemonCommand {
         action: String,
         x: f32,
         y: f32,
-        #[allow(dead_code)]
-        #[serde(default)]
-        view_width: f32,
-        #[allow(dead_code)]
-        #[serde(default)]
-        view_height: f32,
     },
     AppcastScroll {
         delta_x: f32,
@@ -139,7 +133,6 @@ pub(crate) struct StatusSnapshot {
     pub(crate) hotspot_ssid: Option<String>,
     pub(crate) wifi_share_available: bool,
     pub(crate) wifi_share_ssid: Option<String>,
-    pub(crate) webdav_url: String,
     pub(crate) busy_action: Option<String>,
     pub(crate) signed_in: bool,
     pub(crate) account_email: Option<String>,
@@ -275,7 +268,6 @@ pub(crate) struct SharedState {
     pub(crate) wifi_share_available: bool,
     pub(crate) wifi_share_ssid: Option<String>,
     pub(crate) wifi_share_password: Option<String>,
-    pub(crate) webdav_url: String,
     pub(crate) busy_action: Option<String>,
     pub(crate) signed_in: bool,
     pub(crate) account_email: Option<String>,
@@ -316,7 +308,6 @@ impl SharedState {
             hotspot_ssid: self.hotspot_ssid.clone(),
             wifi_share_available: self.wifi_share_available,
             wifi_share_ssid: self.wifi_share_ssid.clone(),
-            webdav_url: self.webdav_url.clone(),
             busy_action: self.busy_action.clone(),
             signed_in: self.signed_in,
             account_email: self.account_email.clone(),

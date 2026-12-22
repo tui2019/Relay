@@ -1,6 +1,5 @@
 use crate::ble::{
-    read_framed, read_framed_half, run_tether_ble, scan_for_phone, write_framed, write_framed_half,
-    BleWeaveConn, TetherMode,
+    read_framed, run_tether_ble, scan_for_phone, write_framed, BleWeaveConn, TetherMode,
 };
 use crate::keybox_sync::{default_data_dir, format_keybox_summary};
 use crate::protocol::{
@@ -98,7 +97,7 @@ pub(crate) async fn run_devicelink_session(
     let mut next_payload_id: i64 = 100;
     for f in build_bytes_payload_frames(next_payload_id, &wakeup) {
         let enc = conn.d2d.encrypt_message(&f.encode_to_vec());
-        conn.send_weave_msg(&build_ble_v2_data(conn.shash, &enc))
+        conn.send_weave_msg(&build_ble_v2_data(conn.shash(), &enc))
             .await?;
     }
     log_msg("DTDI wakeup sent; waiting for Wi-Fi LAN upgrade...");
@@ -146,7 +145,7 @@ pub(crate) async fn run_devicelink_session(
                         .d2d
                         .encrypt_message(&build_keep_alive(true, ka.seq_num).encode_to_vec());
                     let _ = conn
-                        .send_weave_msg(&build_ble_v2_data(conn.shash, &ack_enc))
+                        .send_weave_msg(&build_ble_v2_data(conn.shash(), &ack_enc))
                         .await;
                 }
             }
@@ -221,7 +220,7 @@ pub(crate) async fn run_devicelink_session(
                             let last_enc = conn
                                 .d2d
                                 .encrypt_message(&build_bwu_event(2).encode_to_vec());
-                            conn.send_weave_msg(&build_ble_v2_data(conn.shash, &last_enc))
+                            conn.send_weave_msg(&build_ble_v2_data(conn.shash(), &last_enc))
                                 .await?;
                             let mut saw_last = false;
                             let mut saw_safe = false;
@@ -245,7 +244,7 @@ pub(crate) async fn run_devicelink_session(
                                                 .d2d
                                                 .encrypt_message(&build_bwu_event(3).encode_to_vec());
                                             conn.send_weave_msg(&build_ble_v2_data(
-                                                conn.shash, &safe_enc,
+                                                conn.shash(), &safe_enc,
                                             ))
                                             .await?;
                                         }
@@ -269,7 +268,7 @@ pub(crate) async fn run_devicelink_session(
                             };
                             let _ = conn
                                 .send_weave_msg(&build_ble_v2_data(
-                                    conn.shash,
+                                    conn.shash(),
                                     &disc.encode_to_vec(),
                                 ))
                                 .await;
@@ -301,7 +300,7 @@ pub(crate) async fn run_devicelink_session(
     let (tcp_frame_tx, mut tcp_frame_rx) = mpsc::channel::<Result<Vec<u8>, String>>(128);
     let reader_task = tokio::spawn(async move {
         loop {
-            match read_framed_half(&mut tcp_read).await {
+            match read_framed(&mut tcp_read).await {
                 Ok(frame) => {
                     if tcp_frame_tx.send(Ok(frame)).await.is_err() {
                         break;
@@ -337,7 +336,7 @@ pub(crate) async fn run_devicelink_session(
 
     for pkt in DeviceLinkSession::build_desktop_handshake(device_id, "macOS") {
         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-            write_framed_half(&mut tcp_write, &enc).await?;
+            write_framed(&mut tcp_write, &enc).await?;
         }
     }
 
@@ -482,7 +481,7 @@ pub(crate) async fn run_devicelink_session(
                 }
                 ka_seq = ka_seq.wrapping_add(1);
                 let ka_enc = d2d.encrypt_message(&build_keep_alive(false, Some(ka_seq)).encode_to_vec());
-                match tokio::time::timeout(Duration::from_secs(4), write_framed_half(&mut tcp_write, &ka_enc)).await {
+                match tokio::time::timeout(Duration::from_secs(4), write_framed(&mut tcp_write, &ka_enc)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => break Err(format!("TCP keepalive failed: {e}")),
                     Err(_) => break Err("TCP keepalive write timed out".into()),
@@ -498,7 +497,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::GetDoc(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -511,7 +510,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::GetChildren(Vec::new(), reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -524,7 +523,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::OpenDoc(chunks));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -542,7 +541,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::GetThumbnail(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -560,7 +559,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::DocMutation(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -571,7 +570,7 @@ pub(crate) async fn run_devicelink_session(
                         qa_pending.insert(rid, PendingQaRpc::BoolMutation(reply));
                         let mut ok = true;
                         for enc in send_dl(&mut d2d, &mut next_payload_id, start_pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 ok = false;
                                 break;
                             }
@@ -584,7 +583,7 @@ pub(crate) async fn run_devicelink_session(
                                     msg,
                                 );
                                 for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
-                                    if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                    if write_framed(&mut tcp_write, &enc).await.is_err() {
                                         ok = false;
                                         break;
                                     }
@@ -598,7 +597,7 @@ pub(crate) async fn run_devicelink_session(
                             let end_pkt =
                                 DeviceLinkSession::build_stream_end(rid, SERVICE_QUICK_ACCESS);
                             for enc in send_dl(&mut d2d, &mut next_payload_id, end_pkt) {
-                                if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                if write_framed(&mut tcp_write, &enc).await.is_err() {
                                     break;
                                 }
                             }
@@ -612,7 +611,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::BoolMutation(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -629,7 +628,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::DocMutation(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -646,7 +645,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         qa_pending.insert(rid, PendingQaRpc::BoolMutation(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -666,7 +665,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         appcast_pending.insert(rid, PendingAppCastRpc::TriggerSetup(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -679,7 +678,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         appcast_pending.insert(rid, PendingAppCastRpc::GetAppList(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -695,7 +694,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         appcast_pending.insert(rid, PendingAppCastRpc::GetIcon(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -708,7 +707,7 @@ pub(crate) async fn run_devicelink_session(
                         );
                         appcast_pending.insert(rid, PendingAppCastRpc::EstablishOpenScreen(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                 break;
                             }
                         }
@@ -730,7 +729,7 @@ pub(crate) async fn run_devicelink_session(
                                         msg.encode_to_vec(),
                                     );
                                     for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
-                                        if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                        if write_framed(&mut tcp_write, &enc).await.is_err() {
                                             break;
                                         }
                                     }
@@ -762,7 +761,7 @@ pub(crate) async fn run_devicelink_session(
                                         msg.encode_to_vec(),
                                     );
                                     for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
-                                        if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                        if write_framed(&mut tcp_write, &enc).await.is_err() {
                                             break;
                                         }
                                     }
@@ -789,7 +788,7 @@ pub(crate) async fn run_devicelink_session(
                     inner,
                 );
                 for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                    if let Err(e) = write_framed_half(&mut tcp_write, &enc).await {
+                    if let Err(e) = write_framed(&mut tcp_write, &enc).await {
                         log_msg(format!("Failed sending notification action: {e}"));
                         break;
                     }
@@ -815,7 +814,7 @@ pub(crate) async fn run_devicelink_session(
                     if let Some(ka) = v1.keep_alive {
                         if !ka.ack.unwrap_or(false) {
                             let ack_enc = d2d.encrypt_message(&build_keep_alive(true, ka.seq_num).encode_to_vec());
-                            let _ = write_framed_half(&mut tcp_write, &ack_enc).await;
+                            let _ = write_framed(&mut tcp_write, &ack_enc).await;
                         }
                     }
                     continue;
@@ -852,7 +851,7 @@ pub(crate) async fn run_devicelink_session(
                                         next_payload_id += 1;
                                         for frame in build_bytes_payload_frames(next_payload_id, &wrapped) {
                                             let enc = d2d.encrypt_message(&frame.encode_to_vec());
-                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                            let _ = write_framed(&mut tcp_write, &enc).await;
                                         }
                                     }
                                     match maybe_full {
@@ -894,7 +893,7 @@ pub(crate) async fn run_devicelink_session(
                                                     let att_pkt = DeviceLinkSession::build_attestation_info(chain);
                                                     let mut ok = true;
                                                     for enc in send_dl(&mut d2d, &mut next_payload_id, att_pkt) {
-                                                        if let Err(e) = write_framed_half(&mut tcp_write, &enc).await {
+                                                        if let Err(e) = write_framed(&mut tcp_write, &enc).await {
                                                             log_msg(format!("Failed sending AttestationInfo: {e}"));
                                                             ok = false;
                                                             break;
@@ -945,7 +944,7 @@ pub(crate) async fn run_devicelink_session(
                                         );
                                         auto_apps_req_id = Some(rid);
                                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                            let _ = write_framed(&mut tcp_write, &enc).await;
                                         }
                                     }
                                     if svcs.iter().any(|s| s == SERVICE_NOTIFICATION_SYNC) && notif_req_id.is_none() {
@@ -956,7 +955,7 @@ pub(crate) async fn run_devicelink_session(
                                         );
                                         notif_req_id = Some(rid);
                                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                            let _ = write_framed(&mut tcp_write, &enc).await;
                                         }
                                         log_msg("Subscribed to live Notification Sync");
                                     }
@@ -971,7 +970,7 @@ pub(crate) async fn run_devicelink_session(
                                             );
                                             cdm_can_form_req_id = Some(rid);
                                             for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                                                let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                let _ = write_framed(&mut tcp_write, &enc).await;
                                             }
                                             log_msg("Probing CompanionTransportService.CanFormCompanionTransportWithDevice...");
                                         }
@@ -1003,7 +1002,7 @@ pub(crate) async fn run_devicelink_session(
                                             resp.encode_to_vec(),
                                         );
                                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
-                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                            let _ = write_framed(&mut tcp_write, &enc).await;
                                         }
                                     }
                                 }
@@ -1074,7 +1073,7 @@ pub(crate) async fn run_devicelink_session(
                                                 );
                                                 cdm_caps_req_id = Some(caps_rid);
                                                 for enc in send_dl(&mut d2d, &mut next_payload_id, caps_start) {
-                                                    let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                    let _ = write_framed(&mut tcp_write, &enc).await;
                                                 }
                                                 let caps_msg = CompanionTransportCapabilities {
                                                     capabilities: vec![
@@ -1090,7 +1089,7 @@ pub(crate) async fn run_devicelink_session(
                                                     caps_msg.encode_to_vec(),
                                                 );
                                                 for enc in send_dl(&mut d2d, &mut next_payload_id, caps_data) {
-                                                    let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                    let _ = write_framed(&mut tcp_write, &enc).await;
                                                 }
 
                                                 // 2. StartDataTransfer bidi stream -> CDM SecureChannel
@@ -1100,7 +1099,7 @@ pub(crate) async fn run_devicelink_session(
                                                 );
                                                 cdm_data_req_id = Some(data_rid);
                                                 for enc in send_dl(&mut d2d, &mut next_payload_id, data_start) {
-                                                    let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                    let _ = write_framed(&mut tcp_write, &enc).await;
                                                 }
                                                 let ch = CdmSecureChannel::start_responder(kb);
                                                 cdm_channel = Some(ch);
@@ -1139,7 +1138,7 @@ pub(crate) async fn run_devicelink_session(
                                                                             msg.encode_to_vec(),
                                                                         );
                                                                         for enc in send_dl(&mut d2d, &mut next_payload_id, dpkt) {
-                                                                            let _ = write_framed_half(&mut tcp_write, &enc).await;
+                                                                            let _ = write_framed(&mut tcp_write, &enc).await;
                                                                         }
                                                                     }
                                                                     for cev in events {
@@ -1350,7 +1349,7 @@ pub(crate) async fn run_devicelink_session(
                                                             "client cancelled",
                                                         );
                                                         for enc in send_dl(&mut d2d, &mut next_payload_id, cancel_pkt) {
-                                                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                                            if write_framed(&mut tcp_write, &enc).await.is_err() {
                                                                 break;
                                                             }
                                                         }

@@ -242,7 +242,6 @@ enum {
 @property (nonatomic, copy) NSString *hotspotSsid;
 @property (nonatomic, assign) BOOL wifiShareAvailable;
 @property (nonatomic, copy) NSString *wifiShareSsid;
-@property (nonatomic, copy) NSString *webdavUrl;
 @property (nonatomic, copy) NSString *busyAction;
 @property (nonatomic, assign) BOOL signedIn;
 @property (nonatomic, copy) NSString *accountEmail;

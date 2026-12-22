@@ -6,7 +6,6 @@
     self = [super init];
     if (self) {
         _deviceName = @"Android Phone";
-        _webdavUrl = @"http://127.0.0.1:48921/";
         _daemonWriteQueue = dispatch_queue_create("com.relay.daemon-write", DISPATCH_QUEUE_SERIAL);
         _stdoutBuffer = [NSMutableData data];
         _seenNotificationKeys = [NSMutableSet set];
@@ -1313,9 +1312,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             self.hotspotSsid = [ev[@"hotspot_ssid"] isKindOfClass:[NSString class]] ? ev[@"hotspot_ssid"] : nil;
             self.wifiShareAvailable = [ev[@"wifi_share_available"] boolValue];
             self.wifiShareSsid = [ev[@"wifi_share_ssid"] isKindOfClass:[NSString class]] ? ev[@"wifi_share_ssid"] : nil;
-            if ([ev[@"webdav_url"] isKindOfClass:[NSString class]]) {
-                self.webdavUrl = ev[@"webdav_url"];
-            }
             self.busyAction = [ev[@"busy_action"] isKindOfClass:[NSString class]] ? ev[@"busy_action"] : nil;
             self.signedIn = [ev[@"signed_in"] boolValue];
             self.accountEmail = [ev[@"account_email"] isKindOfClass:[NSString class]] ? ev[@"account_email"] : nil;

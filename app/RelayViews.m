@@ -514,16 +514,13 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     return YES;
 }
 
-- (NSPoint)streamPointForEvent:(NSEvent *)event viewSize:(NSSize *)outViewSize {
+- (NSPoint)streamPointForEvent:(NSEvent *)event {
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
     NSSize bounds = self.bounds.size;
     CGFloat sw = (CGFloat)(self.streamWidth > 0 ? self.streamWidth : 864);
     CGFloat sh = (CGFloat)(self.streamHeight > 0 ? self.streamHeight : 1920);
     CGFloat rw = (CGFloat)(self.requestedWidth > 0 ? self.requestedWidth : sw);
     CGFloat rh = (CGFloat)(self.requestedHeight > 0 ? self.requestedHeight : sh);
-    if (outViewSize) {
-        *outViewSize = NSMakeSize(rw, rh);
-    }
     if (bounds.width <= 0 || bounds.height <= 0) {
         return NSZeroPoint;
     }
@@ -542,15 +539,12 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
 
 - (void)sendTouchAction:(NSString *)action event:(NSEvent *)event {
     if (!self.commandSink) return;
-    NSSize vsz = NSZeroSize;
-    NSPoint pt = [self streamPointForEvent:event viewSize:&vsz];
+    NSPoint pt = [self streamPointForEvent:event];
     self.commandSink(@{
         @"cmd": @"appcast_touch",
         @"action": action,
         @"x": @(pt.x),
-        @"y": @(pt.y),
-        @"view_width": @(vsz.width),
-        @"view_height": @(vsz.height)
+        @"y": @(pt.y)
     });
 }
 
@@ -576,7 +570,7 @@ static int32_t macKeyToAndroidKeycode(NSEvent *ev) {
     CGFloat dx = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaX / 36.0) : event.scrollingDeltaX;
     CGFloat dy = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaY / 36.0) : event.scrollingDeltaY;
     if (fabs(dx) < 0.01 && fabs(dy) < 0.01) return;
-    NSPoint pt = [self streamPointForEvent:event viewSize:NULL];
+    NSPoint pt = [self streamPointForEvent:event];
     self.commandSink(@{
         @"cmd": @"appcast_scroll",
         @"delta_x": @(dx),

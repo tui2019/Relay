@@ -536,8 +536,8 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         // 3. Full Disk Access (Optional — direct Assertions.json read for Focus sync)
         BOOL fdaGranted = relayHasFullDiskAccess();
         NSString *fdaSub = fdaGranted
-            ? @"Reading macOS Focus status directly with zero Shortcuts overhead."
-            : @"Enables instant, shortcut-free Do Not Disturb sync. Toggle Relay on in System Settings.";
+            ? @"Reading macOS Focus status directly for Mac → Phone Do Not Disturb sync."
+            : @"Enables Mac → Phone Do Not Disturb sync. Toggle Relay on in System Settings.";
         [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:370
                                                                    symbol:@"folder.badge.gearshape"
                                                                 iconColor:[NSColor systemPurpleColor]

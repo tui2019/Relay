@@ -49,10 +49,6 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let fallback_creds_path = args
-        .windows(2)
-        .find(|w| w[0] == "--credentials")
-        .map(|w| PathBuf::from(&w[1]));
     let data_dir = args
         .windows(2)
         .find(|w| w[0] == "--data-dir")
@@ -145,17 +141,10 @@ async fn main() {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    // Load initial credentials from synced data_dir first, then optional --credentials fallback
-    let load_creds = |p: &PathBuf| -> Option<CredentialsFile> {
-        fs::read_to_string(p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<CredentialsFile>(&s).ok())
-    };
-    let initial_cfg = load_creds(&synced_creds_path).or_else(|| {
-        fallback_creds_path
-            .as_ref()
-            .and_then(load_creds)
-    });
+    // Load initial credentials from synced data_dir
+    let initial_cfg = fs::read_to_string(&synced_creds_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CredentialsFile>(&s).ok());
 
     let mac_name = local_mac_display_name();
     let (init_device_id, init_device_name, init_keys): (String, String, Vec<DerivedPresenceKey>) =
@@ -184,7 +173,6 @@ async fn main() {
             .preferred_device
             .clone()
             .unwrap_or_else(|| "Android Phone".into()),
-        webdav_url: format!("http://127.0.0.1:{webdav_port}/"),
         signed_in: initial_account.is_some(),
         account_email: initial_account.as_ref().map(|a| a.email.clone()),
         credential_count: init_key_count,
@@ -200,17 +188,16 @@ async fn main() {
     }));
     state.lock().await.emit_status();
 
-    // Start loopback FileProvider API + WebDAV server immediately on 127.0.0.1:<webdav_port>
+    // Start loopback FileProvider HTTP API server immediately on 127.0.0.1:<webdav_port>
     let dl_connected = Arc::new(AtomicBool::new(false));
-    let just_joined_hotspot = Arc::new(AtomicBool::new(false));
     let (qa_tx, mut qa_rx) = mpsc::channel::<QuickAccessRpc>(64);
     let webdav_client = QuickAccessClient::new(qa_tx, dl_connected.clone());
     tokio::spawn(async move {
         if let Err(e) = serve_webdav(webdav_port, webdav_client).await {
-            log_msg(format!("WebDAV server error: {e}"));
+            log_msg(format!("FileProvider API server error: {e}"));
         }
     });
-    log_msg(format!("FileProvider/WebDAV API listening on http://127.0.0.1:{webdav_port}/"));
+    log_msg(format!("FileProvider API listening on http://127.0.0.1:{webdav_port}/"));
 
     // Channels for UI commands
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
@@ -379,7 +366,6 @@ async fn main() {
         let active_appcast = active_appcast.clone();
         let cancel_dl_tx = cancel_dl_tx.clone();
         let dl_connected = dl_connected.clone();
-        let just_joined_hotspot = just_joined_hotspot.clone();
         let ble_enabled = ble_enabled.clone();
         let ble_enable_notify = ble_enable_notify.clone();
         let paused = paused.clone();
@@ -1232,13 +1218,7 @@ async fn main() {
                             reason: "Stopped by user".into(),
                         });
                     }
-                    DaemonCommand::AppcastTouch {
-                        action,
-                        x,
-                        y,
-                        view_width: _,
-                        view_height: _,
-                    } => {
+                    DaemonCommand::AppcastTouch { action, x, y } => {
                         let mut guard = active_appcast.lock().await;
                         if let Some(ref mut ac) = *guard {
                             ac.touch_seq += 1;
@@ -1628,8 +1608,6 @@ async fn main() {
                                                         st.hotspot_active = true;
                                                         st.hotspot_ssid = Some(ssid.clone());
                                                     }
-                                                    just_joined_hotspot
-                                                        .store(true, Ordering::Relaxed);
                                                     let _ = cancel_dl_tx.try_send(());
                                                     Ok(format!(
                                                         "Connected to Instant Hotspot {ssid}"
@@ -1867,7 +1845,6 @@ async fn main() {
         // Verified on Android phone logcat: GMS DTDI only upgrades over STA Wi-Fi LAN (`wlan0`),
         // never over cellular or SoftAP (`ap_br_wlan2`). When phone has no Wi-Fi STA connection,
         // keep BLE free so Start/Stop Instant Hotspot execute immediately, backing off re-probes.
-        let _ = just_joined_hotspot.swap(false, Ordering::Relaxed);
         if phone_on_cellular_only {
             {
                 let mut st = state.lock().await;

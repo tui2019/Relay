@@ -22,15 +22,16 @@ use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 // ---------------------------------------------------------------------------
 // Low-level framed TCP & BLE Weave helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn write_framed_half(stream: &mut OwnedWriteHalf, payload: &[u8]) -> Result<(), String> {
+pub(crate) async fn write_framed<W: AsyncWriteExt + Unpin>(
+    stream: &mut W,
+    payload: &[u8],
+) -> Result<(), String> {
     let len = (payload.len() as u32).to_be_bytes();
     stream
         .write_all(&len)
@@ -43,7 +44,7 @@ pub(crate) async fn write_framed_half(stream: &mut OwnedWriteHalf, payload: &[u8
     stream.flush().await.map_err(|e| format!("TCP flush: {e}"))
 }
 
-pub(crate) async fn read_framed_half(stream: &mut OwnedReadHalf) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_framed<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<Vec<u8>, String> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -61,54 +62,33 @@ pub(crate) async fn read_framed_half(stream: &mut OwnedReadHalf) -> Result<Vec<u
     Ok(buf)
 }
 
-pub(crate) async fn write_framed(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
-    let len = (payload.len() as u32).to_be_bytes();
-    stream
-        .write_all(&len)
-        .await
-        .map_err(|e| format!("TCP write len: {e}"))?;
-    stream
-        .write_all(payload)
-        .await
-        .map_err(|e| format!("TCP write body: {e}"))?;
-    stream.flush().await.map_err(|e| format!("TCP flush: {e}"))
+struct BleWeaveTransport {
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    framer: WeaveFramer,
+    pending_rx: VecDeque<Vec<u8>>,
+    rx_ble_buf: Vec<u8>,
+    shash: [u8; 3],
 }
 
-pub(crate) async fn read_framed(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| format!("TCP read len: {e}"))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 8 * 1024 * 1024 {
-        return Err(format!("TCP frame too large: {len}"));
+impl BleWeaveTransport {
+    fn new(
+        stdin: ChildStdin,
+        lines: tokio::io::Lines<BufReader<ChildStdout>>,
+        shash: [u8; 3],
+    ) -> Self {
+        Self {
+            stdin,
+            lines,
+            framer: WeaveFramer::new(20),
+            pending_rx: VecDeque::new(),
+            rx_ble_buf: Vec::new(),
+            shash,
+        }
     }
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|e| format!("TCP read body: {e}"))?;
-    Ok(buf)
-}
 
-pub(crate) struct BleWeaveConn {
-    pub(crate) child: Child,
-    pub(crate) stdin: ChildStdin,
-    pub(crate) lines: tokio::io::Lines<BufReader<ChildStdout>>,
-    pub(crate) framer: WeaveFramer,
-    pub(crate) pending_rx: VecDeque<Vec<u8>>,
-    pub(crate) rx_ble_buf: Vec<u8>,
-    pub(crate) shash: [u8; 3],
-    pub(crate) d2d: D2DConnectionContext,
-    pub(crate) ep_id: String,
-}
-
-impl BleWeaveConn {
-    async fn next_mac_event(
-        lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
-    ) -> Result<serde_json::Value, String> {
-        match tokio::time::timeout(Duration::from_secs(22), lines.next_line()).await {
+    async fn next_mac_event(&mut self) -> Result<serde_json::Value, String> {
+        match tokio::time::timeout(Duration::from_secs(22), self.lines.next_line()).await {
             Ok(Ok(Some(line))) => {
                 serde_json::from_str(&line).map_err(|e| format!("bad mac JSON: {e}"))
             }
@@ -118,22 +98,15 @@ impl BleWeaveConn {
         }
     }
 
-    async fn send_gatt_packet(
-        stdin: &mut ChildStdin,
-        lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
-        framer: &mut WeaveFramer,
-        pending_rx: &mut VecDeque<Vec<u8>>,
-        got_confirm: &mut bool,
-        pkt: &[u8],
-    ) -> Result<(), String> {
+    async fn send_gatt_packet(&mut self, got_confirm: &mut bool, pkt: &[u8]) -> Result<(), String> {
         let cmd = format!("write {}\n", hex::encode(pkt));
-        stdin
+        self.stdin
             .write_all(cmd.as_bytes())
             .await
             .map_err(|e| format!("weave_tx write: {e}"))?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
+        self.stdin.flush().await.map_err(|e| e.to_string())?;
         loop {
-            let ev = Self::next_mac_event(lines).await?;
+            let ev = self.next_mac_event().await?;
             match ev.get("event").and_then(|v| v.as_str()) {
                 Some("weave_tx_ack") => {
                     let err = ev.get("error").and_then(|e| e.as_str()).unwrap_or("");
@@ -146,8 +119,8 @@ impl BleWeaveConn {
                 Some("weave_rx") => {
                     let hx = ev.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
                     if let Ok(raw) = hex::decode(hx) {
-                        match framer.feed_rx(&raw) {
-                            Ok(WeaveRxEvent::DataMessage(msg)) => pending_rx.push_back(msg),
+                        match self.framer.feed_rx(&raw) {
+                            Ok(WeaveRxEvent::DataMessage(msg)) => self.pending_rx.push_back(msg),
                             Ok(WeaveRxEvent::ConnectionConfirm { .. }) => *got_confirm = true,
                             _ => {}
                         }
@@ -159,23 +132,15 @@ impl BleWeaveConn {
         }
     }
 
-    pub(crate) async fn send_weave_msg(&mut self, payload: &[u8]) -> Result<(), String> {
+    async fn send_weave_msg(&mut self, payload: &[u8]) -> Result<(), String> {
         let mut dummy_confirm = true;
         for pkt in self.framer.packetize_data(payload) {
-            Self::send_gatt_packet(
-                &mut self.stdin,
-                &mut self.lines,
-                &mut self.framer,
-                &mut self.pending_rx,
-                &mut dummy_confirm,
-                &pkt,
-            )
-            .await?;
+            self.send_gatt_packet(&mut dummy_confirm, &pkt).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn recv_ble_frame(&mut self) -> Result<Vec<u8>, String> {
+    async fn recv_ble_frame(&mut self) -> Result<Vec<u8>, String> {
         loop {
             if self.rx_ble_buf.len() >= 4 {
                 let len = u32::from_be_bytes([
@@ -194,7 +159,7 @@ impl BleWeaveConn {
                 m
             } else {
                 loop {
-                    let ev = Self::next_mac_event(&mut self.lines).await?;
+                    let ev = self.next_mac_event().await?;
                     match ev.get("event").and_then(|e| e.as_str()) {
                         Some("weave_rx") => {
                             let hx = ev.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
@@ -231,6 +196,27 @@ impl BleWeaveConn {
                 let _ = self.send_weave_msg(&ack).await;
             }
         }
+    }
+}
+
+pub(crate) struct BleWeaveConn {
+    pub(crate) child: Child,
+    transport: BleWeaveTransport,
+    pub(crate) d2d: D2DConnectionContext,
+    pub(crate) ep_id: String,
+}
+
+impl BleWeaveConn {
+    pub(crate) fn shash(&self) -> [u8; 3] {
+        self.transport.shash
+    }
+
+    pub(crate) async fn send_weave_msg(&mut self, payload: &[u8]) -> Result<(), String> {
+        self.transport.send_weave_msg(payload).await
+    }
+
+    pub(crate) async fn recv_ble_frame(&mut self) -> Result<Vec<u8>, String> {
+        self.transport.recv_ble_frame().await
     }
 
     pub(crate) async fn connect(
@@ -274,17 +260,14 @@ impl BleWeaveConn {
             .spawn()
             .map_err(|e| format!("Failed to spawn RelayBridge weave: {e}"))?;
 
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
-        let mut lines = BufReader::new(stdout).lines();
-        let mut framer = WeaveFramer::new(20);
-        let mut pending_rx = VecDeque::new();
-        let rx_ble_buf = Vec::new();
         let shash = service_id_hash(service_id);
+        let mut transport = BleWeaveTransport::new(stdin, BufReader::new(stdout).lines(), shash);
 
         let max_write_len: u16;
         loop {
-            let ev = Self::next_mac_event(&mut lines).await?;
+            let ev = transport.next_mac_event().await?;
             match ev.get("event").and_then(|e| e.as_str()) {
                 Some("weave_ready") => {
                     max_write_len = ev
@@ -312,25 +295,17 @@ impl BleWeaveConn {
         }
 
         let mut got_confirm = false;
-        let conn_req = framer.build_connection_request(max_write_len);
-        Self::send_gatt_packet(
-            &mut stdin,
-            &mut lines,
-            &mut framer,
-            &mut pending_rx,
-            &mut got_confirm,
-            &conn_req,
-        )
-        .await?;
+        let conn_req = transport.framer.build_connection_request(max_write_len);
+        transport.send_gatt_packet(&mut got_confirm, &conn_req).await?;
 
         while !got_confirm {
-            let ev = Self::next_mac_event(&mut lines).await?;
+            let ev = transport.next_mac_event().await?;
             match ev.get("event").and_then(|e| e.as_str()) {
                 Some("weave_rx") => {
                     let hx = ev.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
                     let raw = hex::decode(hx).map_err(|e| e.to_string())?;
                     if let WeaveRxEvent::ConnectionConfirm { .. } =
-                        framer.feed_rx(&raw).map_err(|e| e.to_string())?
+                        transport.framer.feed_rx(&raw).map_err(|e| e.to_string())?
                     {
                         got_confirm = true;
                     }
@@ -344,18 +319,9 @@ impl BleWeaveConn {
         }
 
         // BLE v2 introduction
-        let intro = build_ble_v2_introduction(shash);
-        for pkt in framer.packetize_data(&intro) {
-            Self::send_gatt_packet(
-                &mut stdin,
-                &mut lines,
-                &mut framer,
-                &mut pending_rx,
-                &mut got_confirm,
-                &pkt,
-            )
+        transport
+            .send_weave_msg(&build_ble_v2_introduction(shash))
             .await?;
-        }
 
         // Presence CONNECTION_REQUEST (use a fresh random 4-char endpoint_id per session so
         // rapid reconnects never collide with a stale NearbyConnections endpoint slot!)
@@ -368,116 +334,83 @@ impl BleWeaveConn {
         let numeric_id: i64 = device_id.parse().unwrap_or(1_234_567_890);
         let nc_req =
             build_presence_connection_request(&ep_id, numeric_id, device_name, rand::random());
-        let nc_req_ble = build_ble_v2_data(shash, &nc_req.encode_to_vec());
-        for pkt in framer.packetize_data(&nc_req_ble) {
-            Self::send_gatt_packet(
-                &mut stdin,
-                &mut lines,
-                &mut framer,
-                &mut pending_rx,
-                &mut got_confirm,
-                &pkt,
-            )
+        transport
+            .send_weave_msg(&build_ble_v2_data(shash, &nc_req.encode_to_vec()))
             .await?;
-        }
 
-        // UKEY2 CLIENT_INIT
+        // UKEY2 CLIENT_INIT -> SERVER_INIT -> CLIENT_FINISH
         let (initiator, client_init) = Ukey2Initiator::start();
-        let ci_ble = build_ble_v2_data(shash, &client_init);
-        for pkt in framer.packetize_data(&ci_ble) {
-            Self::send_gatt_packet(
-                &mut stdin,
-                &mut lines,
-                &mut framer,
-                &mut pending_rx,
-                &mut got_confirm,
-                &pkt,
-            )
+        transport
+            .send_weave_msg(&build_ble_v2_data(shash, &client_init))
             .await?;
+
+        let server_init = transport.recv_ble_frame().await?;
+        let (client_finish, d2d) = initiator
+            .handle_server_init(&server_init)
+            .map_err(|e| format!("UKEY2 SERVER_INIT: {e}"))?;
+        transport
+            .send_weave_msg(&build_ble_v2_data(shash, &client_finish))
+            .await?;
+
+        // Presence one-way authentication (plaintext before encryption)
+        let auth_payload = build_one_way_presence_auth_message(&d2d.auth_string, &peer_key_seed);
+        let auth_ble = build_ble_v2_data(
+            shash,
+            &build_authentication_message(auth_payload).encode_to_vec(),
+        );
+        transport.send_weave_msg(&auth_ble).await?;
+
+        let peer_auth_raw = transport.recv_ble_frame().await?;
+        let peer_auth = OfflineFrame::decode(peer_auth_raw.as_slice())
+            .map_err(|e| format!("decode peer auth: {e}"))?;
+        if peer_auth.v1.as_ref().and_then(|v| v.r#type) != Some(8) {
+            let _ = child.kill().await;
+            return Err(format!("Peer rejected Presence auth: {peer_auth:?}"));
+        }
+        let res_ble = build_ble_v2_data(shash, &build_authentication_result(1).encode_to_vec());
+        transport.send_weave_msg(&res_ble).await?;
+        let peer_res_raw = transport.recv_ble_frame().await?;
+        let peer_res = OfflineFrame::decode(peer_res_raw.as_slice())
+            .map_err(|e| format!("decode peer auth result: {e}"))?;
+        let st = peer_res
+            .v1
+            .as_ref()
+            .and_then(|v| v.authentication_result.as_ref())
+            .and_then(|r| r.result)
+            .unwrap_or(-1);
+        if st != 1 && st != 0 {
+            let _ = child.kill().await;
+            return Err(format!("Peer Presence auth status={st}"));
         }
 
-        // Temporary struct for clean recv_ble_frame during UKEY2/Presence auth
-        let dummy_d2d = {
-            // Read SERVER_INIT
-            let mut conn_pre = BlePreAuth {
-                stdin,
-                lines,
-                framer,
-                pending_rx,
-                rx_ble_buf,
-                shash,
-            };
-            let server_init = conn_pre.recv_ble_frame().await?;
-            let (client_finish, d2d) = initiator
-                .handle_server_init(&server_init)
-                .map_err(|e| format!("UKEY2 SERVER_INIT: {e}"))?;
-            let cf_ble = build_ble_v2_data(shash, &client_finish);
-            conn_pre.send_weave_msg(&cf_ble).await?;
-
-            // Presence one-way authentication (plaintext before encryption)
-            let auth_payload = build_one_way_presence_auth_message(&d2d.auth_string, &peer_key_seed);
-            let auth_ble = build_ble_v2_data(shash, &build_authentication_message(auth_payload).encode_to_vec());
-            conn_pre.send_weave_msg(&auth_ble).await?;
-
-            let peer_auth_raw = conn_pre.recv_ble_frame().await?;
-            let peer_auth = OfflineFrame::decode(peer_auth_raw.as_slice())
-                .map_err(|e| format!("decode peer auth: {e}"))?;
-            if peer_auth.v1.as_ref().and_then(|v| v.r#type) != Some(8) {
-                let _ = child.kill().await;
-                return Err(format!("Peer rejected Presence auth: {peer_auth:?}"));
-            }
-            let res_ble = build_ble_v2_data(shash, &build_authentication_result(1).encode_to_vec());
-            conn_pre.send_weave_msg(&res_ble).await?;
-            let peer_res_raw = conn_pre.recv_ble_frame().await?;
-            let peer_res = OfflineFrame::decode(peer_res_raw.as_slice())
-                .map_err(|e| format!("decode peer auth result: {e}"))?;
-            let st = peer_res
-                .v1
-                .as_ref()
-                .and_then(|v| v.authentication_result.as_ref())
-                .and_then(|r| r.result)
-                .unwrap_or(-1);
-            if st != 1 && st != 0 {
-                let _ = child.kill().await;
-                return Err(format!("Peer Presence auth status={st}"));
-            }
-
-            // Plaintext CONNECTION_RESPONSE(ACCEPT)
-            let acc_ble = build_ble_v2_data(shash, &build_connection_response(true).encode_to_vec());
-            conn_pre.send_weave_msg(&acc_ble).await?;
-            loop {
-                let pr = conn_pre.recv_ble_frame().await?;
-                let pf = OfflineFrame::decode(pr.as_slice()).map_err(|e| e.to_string())?;
-                match pf.v1.as_ref().and_then(|v| v.r#type) {
-                    Some(2) => break,
-                    Some(5) => {
-                        let ka = pf.v1.as_ref().and_then(|v| v.keep_alive.as_ref());
-                        if !ka.and_then(|k| k.ack).unwrap_or(false) {
-                            let ack = build_keep_alive(true, ka.and_then(|k| k.seq_num));
-                            conn_pre
-                                .send_weave_msg(&build_ble_v2_data(shash, &ack.encode_to_vec()))
-                                .await?;
-                        }
+        // Plaintext CONNECTION_RESPONSE(ACCEPT)
+        let acc_ble = build_ble_v2_data(shash, &build_connection_response(true).encode_to_vec());
+        transport.send_weave_msg(&acc_ble).await?;
+        loop {
+            let pr = transport.recv_ble_frame().await?;
+            let pf = OfflineFrame::decode(pr.as_slice()).map_err(|e| e.to_string())?;
+            match pf.v1.as_ref().and_then(|v| v.r#type) {
+                Some(2) => break,
+                Some(5) => {
+                    let ka = pf.v1.as_ref().and_then(|v| v.keep_alive.as_ref());
+                    if !ka.and_then(|k| k.ack).unwrap_or(false) {
+                        let ack = build_keep_alive(true, ka.and_then(|k| k.seq_num));
+                        transport
+                            .send_weave_msg(&build_ble_v2_data(shash, &ack.encode_to_vec()))
+                            .await?;
                     }
-                    Some(6) => {
-                        let _ = child.kill().await;
-                        return Err("Peer disconnected before CONNECTION_RESPONSE".into());
-                    }
-                    _ => {}
                 }
+                Some(6) => {
+                    let _ = child.kill().await;
+                    return Err("Peer disconnected before CONNECTION_RESPONSE".into());
+                }
+                _ => {}
             }
-            (conn_pre, d2d)
-        };
+        }
 
-        let (pre, d2d) = dummy_d2d;
         Ok(Self {
             child,
-            stdin: pre.stdin,
-            lines: pre.lines,
-            framer: pre.framer,
-            pending_rx: pre.pending_rx,
-            rx_ble_buf: pre.rx_ble_buf,
-            shash: pre.shash,
+            transport,
             d2d,
             ep_id,
         })
@@ -496,98 +429,14 @@ impl BleWeaveConn {
             }),
         };
         let disc_enc = self.d2d.encrypt_message(&disc.encode_to_vec());
+        let shash = self.shash();
         let _ = tokio::time::timeout(
             Duration::from_millis(800),
-            self.send_weave_msg(&build_ble_v2_data(self.shash, &disc_enc)),
+            self.send_weave_msg(&build_ble_v2_data(shash, &disc_enc)),
         )
         .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = self.child.kill().await;
-    }
-}
-
-pub(crate) struct BlePreAuth {
-    pub(crate) stdin: ChildStdin,
-    pub(crate) lines: tokio::io::Lines<BufReader<ChildStdout>>,
-    pub(crate) framer: WeaveFramer,
-    pub(crate) pending_rx: VecDeque<Vec<u8>>,
-    pub(crate) rx_ble_buf: Vec<u8>,
-    pub(crate) shash: [u8; 3],
-}
-
-impl BlePreAuth {
-    pub(crate) async fn send_weave_msg(&mut self, payload: &[u8]) -> Result<(), String> {
-        let mut dummy_confirm = true;
-        for pkt in self.framer.packetize_data(payload) {
-            BleWeaveConn::send_gatt_packet(
-                &mut self.stdin,
-                &mut self.lines,
-                &mut self.framer,
-                &mut self.pending_rx,
-                &mut dummy_confirm,
-                &pkt,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn recv_ble_frame(&mut self) -> Result<Vec<u8>, String> {
-        loop {
-            if self.rx_ble_buf.len() >= 4 {
-                let len = u32::from_be_bytes([
-                    self.rx_ble_buf[0],
-                    self.rx_ble_buf[1],
-                    self.rx_ble_buf[2],
-                    self.rx_ble_buf[3],
-                ]) as usize;
-                if self.rx_ble_buf.len() >= 4 + len {
-                    let frame = self.rx_ble_buf[4..4 + len].to_vec();
-                    self.rx_ble_buf.drain(..4 + len);
-                    return Ok(frame);
-                }
-            }
-            let raw_weave = if let Some(m) = self.pending_rx.pop_front() {
-                m
-            } else {
-                loop {
-                    let ev = BleWeaveConn::next_mac_event(&mut self.lines).await?;
-                    match ev.get("event").and_then(|e| e.as_str()) {
-                        Some("weave_rx") => {
-                            let hx = ev.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
-                            let raw = hex::decode(hx).map_err(|e| e.to_string())?;
-                            match self.framer.feed_rx(&raw).map_err(|e| e.to_string())? {
-                                WeaveRxEvent::DataMessage(msg) => break msg,
-                                WeaveRxEvent::Incomplete
-                                | WeaveRxEvent::ConnectionConfirm { .. } => continue,
-                            }
-                        }
-                        Some("ble_disconnected") => return Err("BLE disconnected".into()),
-                        _ => continue,
-                    }
-                }
-            };
-            if raw_weave.len() < 3 {
-                continue;
-            }
-            if &raw_weave[..3] == b"\x00\x00\x00" {
-                if let Ok(ctrl) = SocketControlFrame::decode(&raw_weave[3..]) {
-                    if ctrl.r#type == Some(2) {
-                        return Err(format!(
-                            "Peer disconnected BLE service {}",
-                            hex::encode(self.shash)
-                        ));
-                    }
-                }
-                continue;
-            }
-            if raw_weave[..3] == self.shash {
-                let chunk = &raw_weave[3..];
-                self.rx_ble_buf.extend_from_slice(chunk);
-                let ack = build_ble_v2_ack(self.shash, chunk.len() as i32);
-                let _ = self.send_weave_msg(&ack).await;
-            }
-        }
     }
 }
 
@@ -762,7 +611,8 @@ pub(crate) async fn run_tether_ble(
     };
     for f in build_bytes_payload_frames(1, &first_req) {
         let enc = conn.d2d.encrypt_message(&f.encode_to_vec());
-        conn.send_weave_msg(&build_ble_v2_data(conn.shash, &enc))
+        let shash = conn.shash();
+        conn.send_weave_msg(&build_ble_v2_data(shash, &enc))
             .await?;
     }
 
@@ -802,8 +652,9 @@ pub(crate) async fn run_tether_ble(
                     let ack_enc = conn
                         .d2d
                         .encrypt_message(&build_keep_alive(true, ka.seq_num).encode_to_vec());
+                    let shash = conn.shash();
                     let _ = conn
-                        .send_weave_msg(&build_ble_v2_data(conn.shash, &ack_enc))
+                        .send_weave_msg(&build_ble_v2_data(shash, &ack_enc))
                         .await;
                 }
             }
