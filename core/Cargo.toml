@@ -1,6 +1,6 @@
 [package]
 name = "relay-core"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Cross-device protocol stack for Android <-> macOS (Nearby Presence LDT, UKEY2, Nearby Connections, DeviceLink, Notification Sync, QuickAccess, Instant Hotspot, Google Presence Sync)"
 license = "MIT"
