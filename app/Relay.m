@@ -1268,7 +1268,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             if (self.deviceLinkConnected && self.keyboxLoaded && !self.keyboxExpired && !self.appcastAvailable && self.phoneApps.count == 0) {
                 if (!self.appcastWaitTimer && !self.appcastWaitTimedOut) {
                     __weak typeof(self) weakSelf = self;
-                    self.appcastWaitTimer = [NSTimer scheduledTimerWithTimeInterval:10.0 repeats:NO block:^(NSTimer * _Nonnull t) {
+                    self.appcastWaitTimer = [NSTimer scheduledTimerWithTimeInterval:25.0 repeats:NO block:^(NSTimer * _Nonnull t) {
                         (void)t;
                         RelayApp *s = weakSelf;
                         if (!s) return;

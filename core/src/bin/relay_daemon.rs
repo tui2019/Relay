@@ -1723,6 +1723,9 @@ async fn main() {
             st.peer_device_id = peer.device_id.clone();
             st.peer_key_seed = Some(peer.key_seed);
             st.ble_nearby = true;
+            if st.phone_wifi_connected != Some(false) {
+                st.lan_connecting = true;
+            }
             st.rssi = Some(peer.rssi);
             st.instant_hotspot_flag = peer.instant_hotspot_available;
             st.emit_status();
@@ -1793,7 +1796,11 @@ async fn main() {
             if tether_probe_failed {
                 // Peripheral UUID likely went stale (e.g. across macOS sleep or BLE RPA rotation).
                 // Clear it and start a fresh BLE scan instead of hammering the dead UUID!
-                state.lock().await.peripheral_id = None;
+                let mut st = state.lock().await;
+                st.peripheral_id = None;
+                st.lan_connecting = false;
+                st.emit_status();
+                drop(st);
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
