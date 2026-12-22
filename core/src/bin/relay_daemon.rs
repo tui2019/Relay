@@ -76,6 +76,8 @@ async fn main() {
     let defer_ble = args.iter().any(|a| a == "--defer-ble");
     let ble_enabled = Arc::new(AtomicBool::new(!defer_ble));
     let ble_enable_notify = Arc::new(tokio::sync::Notify::new());
+    let paused = Arc::new(AtomicBool::new(false));
+    let pause_notify = Arc::new(tokio::sync::Notify::new());
     let fw_probe_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
 
     let account_path = data_dir.join("account.json");
@@ -380,6 +382,8 @@ async fn main() {
         let just_joined_hotspot = just_joined_hotspot.clone();
         let ble_enabled = ble_enabled.clone();
         let ble_enable_notify = ble_enable_notify.clone();
+        let paused = paused.clone();
+        let pause_notify = pause_notify.clone();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -530,6 +534,9 @@ async fn main() {
                             .await;
                     }
                     DaemonCommand::Reconnect => {
+                        if paused.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         state.lock().await.peripheral_id = None;
                         let _ = cancel_dl_tx.try_send(());
                     }
@@ -704,6 +711,26 @@ async fn main() {
                         if !ble_enabled.swap(true, Ordering::SeqCst) {
                             log_msg("Bluetooth authorized; enabling BLE discovery");
                             ble_enable_notify.notify_waiters();
+                        }
+                    }
+                    DaemonCommand::SetPaused { paused: should_pause } => {
+                        let prev = paused.swap(should_pause, Ordering::SeqCst);
+                        if should_pause && !prev {
+                            log_msg("Pausing daemon (Mac sleeping or locked)");
+                            if let Some(ac) = active_appcast.lock().await.take() {
+                                ac.shutdown().await;
+                            }
+                            let _ = cancel_dl_tx.try_send(());
+                            let mut st = state.lock().await;
+                            st.ble_nearby = false;
+                            st.devicelink_connected = false;
+                            st.lan_connecting = false;
+                            st.appcast_active = false;
+                            st.emit_status();
+                        } else if !should_pause && prev {
+                            log_msg("Resuming daemon (Mac awake and unlocked)");
+                            state.lock().await.peripheral_id = None;
+                            pause_notify.notify_waiters();
                         }
                     }
                     DaemonCommand::ProbeFirewall => {
@@ -1659,6 +1686,13 @@ async fn main() {
     let mut dl_fail_streak: u32 = 0;
     let mut cellular_wait_streak: u32 = 0;
     loop {
+        if paused.load(Ordering::SeqCst) {
+            pause_notify.notified().await;
+            while cancel_dl_rx.try_recv().is_ok() {}
+            dl_fail_streak = 0;
+            cellular_wait_streak = 0;
+            continue;
+        }
         if !ble_enabled.load(Ordering::SeqCst) {
             ble_enable_notify.notified().await;
             continue;
@@ -1684,7 +1718,7 @@ async fn main() {
                 }
             }
         };
-        if scan_cancelled {
+        if scan_cancelled || paused.load(Ordering::SeqCst) {
             continue;
         }
 
@@ -1855,6 +1889,10 @@ async fn main() {
             continue;
         }
         cellular_wait_streak = 0;
+
+        if paused.load(Ordering::SeqCst) {
+            continue;
+        }
 
         // Now establish persistent DeviceLink over Wi-Fi LAN TCP (BLE is freed right after upgrade!)
         while cancel_dl_rx.try_recv().is_ok() {}

@@ -48,6 +48,9 @@ pub(crate) enum DaemonCommand {
     },
     UpdateKeyboxNow,
     EnableBle,
+    SetPaused {
+        paused: bool,
+    },
     ProbeFirewall,
     StopFirewallProbe,
     TriggerAppcastSetup,

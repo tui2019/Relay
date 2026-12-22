@@ -273,6 +273,15 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
     [self executeRemoteDndShortcutForActive:active];
 }
 
+static BOOL relayIsSessionLockedOrAsleep(void) {
+    if (CGDisplayIsAsleep(CGMainDisplayID())) return YES;
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) return NO;
+    BOOL locked = [((__bridge NSDictionary *)dict)[@"CGSSessionScreenIsLocked"] boolValue];
+    CFRelease(dict);
+    return locked;
+}
+
 - (void)setupPowerAndNetworkObservers {
     NSNotificationCenter *ws = [[NSWorkspace sharedWorkspace] notificationCenter];
     [ws addObserver:self
@@ -283,6 +292,20 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
            selector:@selector(onSystemDidWake:)
                name:NSWorkspaceDidWakeNotification
              object:nil];
+    [ws addObserver:self
+           selector:@selector(onScreensDidWake:)
+               name:NSWorkspaceScreensDidWakeNotification
+             object:nil];
+
+    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    [dnc addObserver:self
+            selector:@selector(onScreenLocked:)
+                name:@"com.apple.screenIsLocked"
+              object:nil];
+    [dnc addObserver:self
+            selector:@selector(onScreenUnlocked:)
+                name:@"com.apple.screenIsUnlocked"
+              object:nil];
 
     // Watch macOS Wi-Fi / network transitions (e.g. Hotspot <-> Wi-Fi or switching routers)
     // so Relay immediately resets backoff and reconnects instead of waiting for keepalive timeout.
@@ -304,10 +327,11 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
             BOOL changed = (satisfied != strongSelf.lastPathSatisfied) || (usesWifi != strongSelf.lastPathUsesWifi);
             strongSelf.lastPathSatisfied = satisfied;
             strongSelf.lastPathUsesWifi = usesWifi;
-            if (!changed) return;
+            if (!changed || strongSelf.daemonPaused || strongSelf.systemSleeping || strongSelf.screenLocked) return;
             if (satisfied && usesWifi && !strongSelf.deviceLinkConnected) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (weakSelf && !weakSelf.isTerminating && !weakSelf.deviceLinkConnected) {
+                    if (weakSelf && !weakSelf.isTerminating && !weakSelf.deviceLinkConnected &&
+                        !weakSelf.daemonPaused && !weakSelf.systemSleeping && !weakSelf.screenLocked) {
                         [weakSelf sendDaemonCommand:@{@"cmd": @"reconnect"}];
                     }
                 });
@@ -377,32 +401,77 @@ static void relayFocusFSEventsCallback(ConstFSEventStreamRef streamRef,
     }
 }
 
+- (void)syncDaemonPausedStateWithResumeDelay:(NSTimeInterval)resumeDelay {
+    BOOL shouldPause = self.systemSleeping || self.screenLocked;
+    if (shouldPause) {
+        self.resumeGeneration++;
+        if (self.appcastActive || self.appcastWindow != nil) {
+            [self closeAppCastWindowAndStopDaemon:YES];
+        }
+        if (!self.daemonPaused) {
+            self.daemonPaused = YES;
+            self.bleNearby = NO;
+            self.deviceLinkConnected = NO;
+            self.appcastAvailable = NO;
+            self.appcastWaitTimedOut = NO;
+            [self.appcastWaitTimer invalidate];
+            self.appcastWaitTimer = nil;
+            [self updateStatusIcon];
+            [self updateClipboardPollTimerState];
+            [self refreshPopoverUI];
+            [self sendDaemonCommand:@{@"cmd": @"set_paused", @"paused": @YES}];
+        }
+        return;
+    }
+
+    if (!self.daemonPaused) return;
+    NSUInteger gen = ++self.resumeGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(resumeDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        RelayApp *s = weakSelf;
+        if (!s || s.isTerminating || s.resumeGeneration != gen) return;
+        if (s.systemSleeping || s.screenLocked || relayIsSessionLockedOrAsleep()) {
+            return;
+        }
+        s.daemonPaused = NO;
+        [s sendDaemonCommand:@{@"cmd": @"set_paused", @"paused": @NO}];
+    });
+}
+
 - (void)onSystemWillSleep:(NSNotification *)note {
     (void)note;
-    if (self.appcastActive || self.appcastWindow != nil) {
-        [self closeAppCastWindowAndStopDaemon:YES];
-    }
+    self.systemSleeping = YES;
+    [self syncDaemonPausedStateWithResumeDelay:0];
 }
 
 - (void)onSystemDidWake:(NSNotification *)note {
     (void)note;
-    // Clear stale green connected state immediately on wake, then trigger a clean reconnect
-    // once Wi-Fi & CoreBluetooth finish waking up.
-    self.bleNearby = NO;
-    self.deviceLinkConnected = NO;
-    self.appcastAvailable = NO;
-    self.appcastWaitTimedOut = NO;
-    [self.appcastWaitTimer invalidate];
-    self.appcastWaitTimer = nil;
-    [self updateStatusIcon];
-    [self refreshPopoverUI];
+    // Brief DarkWake / PowerChime Lock-Screen wakes leave the session locked or display asleep;
+    // keep the daemon paused until the Mac is genuinely awake and unlocked.
+    self.systemSleeping = NO;
+    self.screenLocked = relayIsSessionLockedOrAsleep();
+    [self syncDaemonPausedStateWithResumeDelay:2.0];
+}
 
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (weakSelf && !weakSelf.isTerminating) {
-            [weakSelf sendDaemonCommand:@{@"cmd": @"reconnect"}];
-        }
-    });
+- (void)onScreensDidWake:(NSNotification *)note {
+    (void)note;
+    if (!self.daemonPaused) return;
+    self.systemSleeping = NO;
+    self.screenLocked = relayIsSessionLockedOrAsleep();
+    [self syncDaemonPausedStateWithResumeDelay:1.5];
+}
+
+- (void)onScreenLocked:(NSNotification *)note {
+    (void)note;
+    self.screenLocked = YES;
+    [self syncDaemonPausedStateWithResumeDelay:0];
+}
+
+- (void)onScreenUnlocked:(NSNotification *)note {
+    (void)note;
+    self.screenLocked = NO;
+    self.systemSleeping = NO;
+    [self syncDaemonPausedStateWithResumeDelay:1.0];
 }
 
 - (void)startUniversalClipboardSync {

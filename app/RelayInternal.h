@@ -278,6 +278,10 @@ enum {
 @property (nonatomic, assign) BOOL hasSeenInitialNetworkPath;
 @property (nonatomic, assign) BOOL lastPathSatisfied;
 @property (nonatomic, assign) BOOL lastPathUsesWifi;
+@property (nonatomic, assign) BOOL systemSleeping;
+@property (nonatomic, assign) BOOL screenLocked;
+@property (nonatomic, assign) BOOL daemonPaused;
+@property (nonatomic, assign) NSUInteger resumeGeneration;
 @property (nonatomic, assign) BOOL isTerminating;
 
 - (NSImage *)iconForPackage:(NSString *)pkg label:(NSString *)label size:(CGFloat)size;
