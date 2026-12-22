@@ -192,16 +192,28 @@ ${ICON_PLIST_ENTRY}
 PLIST
 
 SIGN_IDENTITY="${RELAY_SIGN_IDENTITY:-}"
-if [ -z "$SIGN_IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"Relay Local Dev"'; then
-    SIGN_IDENTITY="Relay Local Dev"
+if [ -z "$SIGN_IDENTITY" ]; then
+    # Auto-detect persistent self-signed code-signing identity by SHA-1 hash
+    # (works without requiring System Keychain trustRoot, while producing stable
+    # `certificate leaf = H"..."` designated requirements instead of per-build cdhash).
+    SIGN_IDENTITY="$(security find-identity -p codesigning 2>/dev/null \
+        | awk '/"(Relay Code Signing|Relay Local Dev)"/ { print $2; exit }')"
 fi
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [ "$SIGN_IDENTITY" != "-" ] && [[ "$SIGN_IDENTITY" != *"Developer ID"* ]]; then
+    SIGN_ARGS+=(--timestamp=none)
+fi
+if [ -n "${RELAY_KEYCHAIN:-}" ]; then
+    SIGN_ARGS+=(--keychain "$RELAY_KEYCHAIN")
+fi
+
 echo "5/5 Signing helpers, FileProvider extension, and Relay.app (identity: $SIGN_IDENTITY)..."
-codesign --force --sign "$SIGN_IDENTITY" --identifier com.relay.mac.daemon "$APP_DIR/Contents/Resources/relay-daemon"
-codesign --force --sign "$SIGN_IDENTITY" --identifier com.relay.mac.bridge "$APP_DIR/Contents/Resources/RelayBridge"
-codesign --force --sign "$SIGN_IDENTITY" --entitlements "$SCRIPT_DIR/RelayFileProvider.entitlements" "$APPEX_DIR"
-codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign "${SIGN_ARGS[@]}" --identifier com.relay.mac.daemon "$APP_DIR/Contents/Resources/relay-daemon"
+codesign "${SIGN_ARGS[@]}" --identifier com.relay.mac.bridge "$APP_DIR/Contents/Resources/RelayBridge"
+codesign "${SIGN_ARGS[@]}" --entitlements "$SCRIPT_DIR/RelayFileProvider.entitlements" "$APPEX_DIR"
+codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built $APP_DIR successfully!"
