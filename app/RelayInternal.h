@@ -183,6 +183,7 @@ enum {
 @property (nonatomic, assign) BOOL setupSignInPending;
 @property (nonatomic, assign) BOOL daemonBleEnabled;
 @property (nonatomic, assign) BOOL notifAuthRequested;
+@property (nonatomic, assign) UNAuthorizationStatus notifAuthStatus;
 
 // Native Google Sign-In WKWebView window (non-persistent store, native macOS Safari UA)
 @property (nonatomic, strong) NSWindow *loginWindow;
@@ -316,9 +317,11 @@ enum {
 - (void)pollMacFocusStatus;
 - (void)pollMacFocusStatusFromEvent:(BOOL)fromFSEvent;
 - (void)requestNotificationAuthorizationIfNeeded;
+- (void)refreshNotificationAuthStatus;
 @end
 
 BOOL relayHasFullDiskAccess(void);
+void relayOpenNotificationsSettings(void);
 
 @interface RelayApp (SetupWizard) <CBCentralManagerDelegate, WKNavigationDelegate>
 - (void)enableDaemonBleNow;

@@ -932,6 +932,22 @@
         [weakSelf.app.statusPopover performClose:nil];
         [weakSelf.app showSetupWizardStartingAtPage:0];
     })];
+    if (a.notifAuthStatus == UNAuthorizationStatusDenied) {
+        RelayHoverButton *notifBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
+        notifBtn.cornerRadius = 6.0;
+        [notifBtn configureIcon:@"bell.slash.fill"
+                      iconColor:[NSColor systemOrangeColor]
+                       iconSize:11.5
+                          title:@"Enable Notifications in System Settings"
+                     titleColor:[NSColor systemOrangeColor]
+                       fontSize:11.5
+                         weight:NSFontWeightMedium
+                       centered:NO];
+        notifBtn.onClick = ^{
+            relayOpenNotificationsSettings();
+        };
+        [genRows addObject:notifBtn];
+    }
     if (!relayHasFullDiskAccess()) {
         RelayHoverButton *fdaBtn = [[RelayHoverButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 8, 28)];
         fdaBtn.cornerRadius = 6.0;

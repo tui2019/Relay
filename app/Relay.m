@@ -705,21 +705,46 @@ static BOOL relayIsSessionLockedOrAsleep(void) {
                                                options:UNNotificationCategoryOptionCustomDismissAction];
 
     [center setNotificationCategories:[NSSet setWithObjects:defaultCat, replyCat, nil]];
+    [self refreshNotificationAuthStatus];
     if (requestAuth) {
         [self requestNotificationAuthorizationIfNeeded];
     }
+}
+
+- (void)refreshNotificationAuthStatus {
+    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    __weak typeof(self) weakSelf = self;
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings * _Nonnull settings) {
+        UNAuthorizationStatus st = settings.authorizationStatus;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RelayApp *s = weakSelf;
+            if (!s) return;
+            BOOL changed = (s.notifAuthStatus != st);
+            s.notifAuthStatus = st;
+            if (changed) {
+                if (s.setupWindow && s.setupPageIndex == 0) {
+                    [s refreshSetupWizardUI];
+                }
+                if (s.statusPopover.isShown && s.popoverVC.showingSettings) {
+                    [s.popoverVC reloadAll];
+                }
+            }
+        });
+    }];
 }
 
 - (void)requestNotificationAuthorizationIfNeeded {
     if (self.notifAuthRequested) return;
     self.notifAuthRequested = YES;
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    __weak typeof(self) weakSelf = self;
     [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
                           completionHandler:^(BOOL granted, NSError * _Nullable error) {
                               (void)granted;
                               if (error) {
                                   NSLog(@"Relay UNUserNotificationCenter auth error: %@", error);
                               }
+                              [weakSelf refreshNotificationAuthStatus];
                           }];
 }
 
@@ -978,6 +1003,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     if (!btn) return;
 
     self.popoverVC.showingSettings = NO;
+    [self refreshNotificationAuthStatus];
     [self.popoverVC reloadAll];
     [self.statusPopover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     [NSApp activateIgnoringOtherApps:YES];

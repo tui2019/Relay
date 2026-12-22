@@ -22,6 +22,17 @@ BOOL relayHasFullDiskAccess(void) {
     return NO;
 }
 
+void relayOpenNotificationsSettings(void) {
+    NSString *urlStr = @"x-apple.systempreferences:com.apple.preference.notifications";
+    if (@available(macOS 13.0, *)) {
+        urlStr = @"x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.relay.mac";
+    }
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (url) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+}
+
 static NSString *relayDaemonExecutablePath(void) {
     NSString *resDir = [[NSBundle mainBundle] resourcePath];
     NSString *daemonPath = [resDir stringByAppendingPathComponent:@"relay-daemon"];
@@ -122,6 +133,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
     if ([CBManager authorization] == CBManagerAuthorizationAllowedAlways) {
         [self enableDaemonBleNow];
     }
+    [self refreshNotificationAuthStatus];
     [self refreshFirewallStateAsync];
     if (self.setupWindow && self.setupPageIndex == 0) {
         [self refreshSetupWizardUI];
@@ -166,7 +178,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
     }
 
     const CGFloat winW = 540.0;
-    const CGFloat winH = 532.0;
+    const CGFloat winH = 596.0;
     NSRect frame = NSMakeRect(0, 0, winW, winH);
     NSWindow *win = [[NSWindow alloc]
         initWithContentRect:frame
@@ -340,8 +352,8 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                           actionTitle:(NSString *)actionTitle
                         actionPrimary:(BOOL)actionPrimary
                                action:(SEL)action {
-    NSView *card = [self makeSetupCardAtY:y height:72.0];
-    [card addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 17, 38, 38)
+    NSView *card = [self makeSetupCardAtY:y height:68.0];
+    [card addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 15, 38, 38)
                                            cornerRadius:10.0
                                             borderWidth:0.0
                                                  symbol:symbol
@@ -363,18 +375,18 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                 }]];
     }
     NSTextField *titleLbl = [NSTextField labelWithAttributedString:titleAttr];
-    titleLbl.frame = NSMakeRect(64, 13, 260, 18);
+    titleLbl.frame = NSMakeRect(64, 11, 260, 18);
     [card addSubview:titleLbl];
 
     NSTextField *subLbl = [NSTextField wrappingLabelWithString:subtitle];
-    subLbl.frame = NSMakeRect(64, 32, 260, 30);
+    subLbl.frame = NSMakeRect(64, 30, 260, 30);
     subLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
     subLbl.textColor = [NSColor secondaryLabelColor];
     subLbl.maximumNumberOfLines = 2;
     [card addSubview:subLbl];
 
     if (granted) {
-        NSView *pill = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(344, 23, 98, 26)];
+        NSView *pill = [[RelayFlippedView alloc] initWithFrame:NSMakeRect(344, 21, 98, 26)];
         pill.wantsLayer = YES;
         pill.layer.cornerRadius = 13.0;
         pill.layer.backgroundColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.15].CGColor;
@@ -395,7 +407,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         [card addSubview:pill];
     } else {
         NSButton *btn = [NSButton buttonWithTitle:actionTitle target:self action:action];
-        btn.frame = NSMakeRect(334, 22, 108, 28);
+        btn.frame = NSMakeRect(334, 20, 108, 28);
         btn.bezelStyle = NSBezelStyleRounded;
         btn.controlSize = NSControlSizeRegular;
         if (actionPrimary) {
@@ -457,7 +469,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         heroSym = @"checkmark.shield.fill";
         heroTint = [NSColor systemBlueColor];
         pageTitle = @"Permissions";
-        pageSub = @"Allow Relay to discover your Android phone over Bluetooth, accept local Wi-Fi connections, and read macOS Focus status.";
+        pageSub = @"Allow Relay to find your phone over Bluetooth, display phone notifications, accept local Wi-Fi connections, and sync Focus status.";
     } else if (self.setupPageIndex == 1) {
         heroSym = self.signedIn ? @"person.crop.circle.badge.checkmark" : @"person.crop.circle";
         heroTint = self.signedIn ? [NSColor systemGreenColor] : [NSColor systemBlueColor];
@@ -495,7 +507,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         NSString *bleSub = bleDenied
             ? @"Denied in System Settings. Enable Relay under Privacy & Security → Bluetooth."
             : @"Required to find your phone nearby and trigger Instant Hotspot.";
-        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:206
+        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:202
                                                                    symbol:@"antenna.radiowaves.left.and.right"
                                                                 iconColor:[NSColor systemBlueColor]
                                                                     title:@"Bluetooth"
@@ -507,7 +519,26 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                                                             actionPrimary:!bleDenied
                                                                    action:@selector(onSetupRequestBluetooth:)]];
 
-        // 2. Incoming Network / Firewall (relay-daemon helper)
+        // 2. Notifications
+        BOOL notifGranted = (self.notifAuthStatus == UNAuthorizationStatusAuthorized ||
+                             self.notifAuthStatus == UNAuthorizationStatusProvisional);
+        BOOL notifDenied = (self.notifAuthStatus == UNAuthorizationStatusDenied);
+        NSString *notifSub = notifDenied
+            ? @"Disabled in System Settings. Turn on Allow Notifications for Relay."
+            : @"Show live phone notifications on your Mac with quick reply and dismiss.";
+        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:280
+                                                                   symbol:@"bell.badge.fill"
+                                                                iconColor:[NSColor systemRedColor]
+                                                                    title:@"Notifications"
+                                                                 optional:NO
+                                                                 subtitle:notifSub
+                                                                  granted:notifGranted
+                                                               grantedTxt:@"Allowed"
+                                                              actionTitle:notifDenied ? @"Open Settings" : @"Allow"
+                                                            actionPrimary:!notifDenied
+                                                                   action:@selector(onSetupRequestNotifications:)]];
+
+        // 3. Incoming Network / Firewall (relay-daemon helper)
         BOOL fwGranted = (self.setupFirewallState == RelayFirewallAllowed || self.setupFirewallState == RelayFirewallOff);
         BOOL fwBlocked = (self.setupFirewallState == RelayFirewallBlocked);
         NSString *fwSub = @"Allow the relay-daemon helper to accept local Wi-Fi connections for AppCast & Files.";
@@ -521,7 +552,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
             fwSub = @"Click Allow on the macOS Firewall prompt, or open Firewall settings.";
             fwBtnTitle = @"Open Settings";
         }
-        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:288
+        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:358
                                                                    symbol:@"network"
                                                                 iconColor:[NSColor systemIndigoColor]
                                                                     title:@"Incoming Network"
@@ -533,12 +564,12 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                                                             actionPrimary:(!fwBlocked && !self.setupFirewallProbeSent)
                                                                    action:@selector(onSetupRequestFirewall:)]];
 
-        // 3. Full Disk Access (Optional — direct Assertions.json read for Focus sync)
+        // 4. Full Disk Access (Optional — direct Assertions.json read for Focus sync)
         BOOL fdaGranted = relayHasFullDiskAccess();
         NSString *fdaSub = fdaGranted
             ? @"Reading macOS Focus status directly for Mac → Phone Do Not Disturb sync."
             : @"Enables Mac → Phone Do Not Disturb sync. Toggle Relay on in System Settings.";
-        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:370
+        [self.setupContentHost addSubview:[self makeSetupPermissionRowAtY:436
                                                                    symbol:@"folder.badge.gearshape"
                                                                 iconColor:[NSColor systemPurpleColor]
                                                                     title:@"Full Disk Access"
@@ -550,7 +581,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                                                             actionPrimary:NO
                                                                    action:@selector(onSetupOpenFullDiskAccess:)]];
     } else if (self.setupPageIndex == 1) {
-        NSView *card = [self makeSetupCardAtY:216 height:196.0];
+        NSView *card = [self makeSetupCardAtY:240 height:196.0];
         [self.setupContentHost addSubview:card];
 
         if (self.signedIn) {
@@ -634,7 +665,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         if (self.keyboxLoaded && self.keyboxExpiresAt.length > 0 && !self.keyboxExpired && !self.keyboxRevoked) {
             kbSub = [NSString stringWithFormat:@"Automatically keep attestation keyboxes up to date. Active keybox valid until %@.", self.keyboxExpiresAt];
         }
-        NSView *kbCard = [self makeSetupCardAtY:212 height:86.0];
+        NSView *kbCard = [self makeSetupCardAtY:228 height:86.0];
         {
             [kbCard addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 23, 40, 40)
                                                      cornerRadius:10.0
@@ -664,7 +695,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         }
         [self.setupContentHost addSubview:kbCard];
 
-        NSView *loginCard = [self makeSetupCardAtY:312 height:86.0];
+        NSView *loginCard = [self makeSetupCardAtY:328 height:86.0];
         {
             [loginCard addSubview:[self makeTintedIconBadgeWithFrame:NSMakeRect(14, 23, 40, 40)
                                                         cornerRadius:10.0
@@ -695,7 +726,7 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
         [self.setupContentHost addSubview:loginCard];
 
         NSTextField *hintLbl = [NSTextField labelWithString:@"You can revisit this Setup Assistant anytime from Relay → Settings."];
-        hintLbl.frame = NSMakeRect(42, 418, 456, 18);
+        hintLbl.frame = NSMakeRect(42, 438, 456, 18);
         hintLbl.alignment = NSTextAlignmentCenter;
         hintLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
         hintLbl.textColor = [NSColor tertiaryLabelColor];
@@ -716,6 +747,31 @@ static RelayFirewallState checkDaemonFirewallStateDirectly(NSString *daemonPath)
                                                                     options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
     }
     [self refreshSetupWizardUI];
+}
+
+- (void)onSetupRequestNotifications:(id)sender {
+    (void)sender;
+    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    __weak typeof(self) weakSelf = self;
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings * _Nonnull settings) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RelayApp *s = weakSelf;
+            if (!s) return;
+            s.notifAuthStatus = settings.authorizationStatus;
+            if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
+                relayOpenNotificationsSettings();
+                [s refreshSetupWizardUI];
+                return;
+            }
+            s.notifAuthRequested = YES;
+            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
+                                  completionHandler:^(BOOL granted, NSError * _Nullable error) {
+                                      (void)granted;
+                                      (void)error;
+                                      [weakSelf refreshNotificationAuthStatus];
+                                  }];
+        });
+    }];
 }
 
 - (void)onSetupRequestFirewall:(id)sender {
