@@ -27,7 +27,7 @@ pub enum QuickAccessRpc {
     },
     OpenDocument {
         path: String,
-        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+        chunks: mpsc::Sender<Result<Vec<u8>, String>>,
     },
     CreateDocument {
         parent_path: String,
@@ -69,6 +69,7 @@ struct DavCache {
 }
 
 const CACHE_TTL: Duration = Duration::from_secs(3);
+const OPEN_DOC_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 pub struct QuickAccessClient {
@@ -178,22 +179,35 @@ impl QuickAccessClient {
         Ok(list)
     }
 
-    pub async fn open_document(&self, path: &str) -> Result<Vec<u8>, String> {
+    pub async fn open_document_stream(
+        &self,
+        path: &str,
+    ) -> Result<mpsc::Receiver<Result<Vec<u8>, String>>, String> {
         if !self.is_connected() {
             return Err("DeviceLink not connected".to_string());
         }
-        let (rtx, rrx) = oneshot::channel();
+        let (ctx, crx) = mpsc::channel(256);
         self.tx
             .send(QuickAccessRpc::OpenDocument {
                 path: path.to_string(),
-                reply: rtx,
+                chunks: ctx,
             })
             .await
             .map_err(|_| "DeviceLink not connected".to_string())?;
-        tokio::time::timeout(Duration::from_secs(60), rrx)
-            .await
-            .map_err(|_| "QuickAccess OpenDocument timeout".to_string())?
-            .map_err(|_| "DeviceLink closed".to_string())?
+        Ok(crx)
+    }
+
+    async fn read_document_all(&self, path: &str) -> Result<Vec<u8>, String> {
+        let mut rx = self.open_document_stream(path).await?;
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(OPEN_DOC_IDLE_TIMEOUT, rx.recv()).await {
+                Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+                Ok(Some(Err(e))) => return Err(e),
+                Ok(None) => return Ok(out),
+                Err(_) => return Err("QuickAccess OpenDocument timeout".to_string()),
+            }
+        }
     }
 
     pub async fn create_document(
@@ -446,31 +460,25 @@ async fn handle_connection(stream: TcpStream, client: QuickAccessClient) -> Resu
                         write_simple(stream, "404 Not Found", conn_hdr).await?;
                     }
                 },
-                ("GET", "/_api/read") => match client.open_document(&qa_path).await {
-                    Ok(bytes) => {
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\n\
-                             Content-Type: application/octet-stream\r\n\
-                             Content-Length: {}\r\n\
-                             Connection: {conn_hdr}\r\n\r\n",
-                            bytes.len()
-                        );
-                        stream
-                            .write_all(resp.as_bytes())
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        stream
-                            .write_all(&bytes)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                ("GET", "/_api/read") => {
+                    match client.open_document_stream(&qa_path).await {
+                        Ok(rx) => {
+                            let ok = stream_chunked_document(
+                                stream,
+                                "application/octet-stream",
+                                conn_hdr,
+                                rx,
+                            )
+                            .await?;
+                            if !ok {
+                                return Ok(());
+                            }
+                        }
+                        Err(_) => {
+                            write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+                        }
                     }
-                    Err(e) if e.contains("not connected") || e.contains("timeout") => {
-                        write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
-                    }
-                    Err(_) => {
-                        write_simple(stream, "404 Not Found", conn_hdr).await?;
-                    }
-                },
+                }
                 ("POST", "/_api/create") => {
                     let parent = query_str
                         .and_then(|q| extract_query_param(q, "parent"))
@@ -722,49 +730,61 @@ async fn handle_connection(stream: TcpStream, client: QuickAccessClient) -> Resu
                         .and_then(|d| d.mime_type)
                         .filter(|m| !m.is_empty() && m != "vnd.android.document/directory")
                         .unwrap_or_else(|| "application/octet-stream".to_string());
-                    match client.open_document(&qa_path).await {
-                        Ok(bytes) => {
-                            if let Some((start, end)) = headers
-                                .get("range")
-                                .and_then(|r| parse_byte_range(r, bytes.len()))
-                            {
-                                let slice = &bytes[start..=end];
-                                let resp = format!(
-                                    "HTTP/1.1 206 Partial Content\r\n\
-                                     Content-Type: {mime}\r\n\
-                                     Content-Range: bytes {start}-{end}/{}\r\n\
-                                     Content-Length: {}\r\n\
-                                     Accept-Ranges: bytes\r\n\
-                                     Connection: {conn_hdr}\r\n\r\n",
-                                    bytes.len(),
-                                    slice.len()
-                                );
-                                stream
-                                    .write_all(resp.as_bytes())
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                stream.write_all(slice).await.map_err(|e| e.to_string())?;
-                            } else {
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\n\
-                                     Content-Type: {mime}\r\n\
-                                     Content-Length: {}\r\n\
-                                     Accept-Ranges: bytes\r\n\
-                                     Connection: {conn_hdr}\r\n\r\n",
-                                    bytes.len()
-                                );
-                                stream
-                                    .write_all(resp.as_bytes())
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                    if let Some(range_hdr) = headers.get("range") {
+                        match client.read_document_all(&qa_path).await {
+                            Ok(bytes) => {
+                                if let Some((start, end)) = parse_byte_range(range_hdr, bytes.len())
+                                {
+                                    let slice = &bytes[start..=end];
+                                    let resp = format!(
+                                        "HTTP/1.1 206 Partial Content\r\n\
+                                         Content-Type: {mime}\r\n\
+                                         Content-Range: bytes {start}-{end}/{}\r\n\
+                                         Content-Length: {}\r\n\
+                                         Accept-Ranges: bytes\r\n\
+                                         Connection: {conn_hdr}\r\n\r\n",
+                                        bytes.len(),
+                                        slice.len()
+                                    );
+                                    stream
+                                        .write_all(resp.as_bytes())
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    stream.write_all(slice).await.map_err(|e| e.to_string())?;
+                                } else {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\n\
+                                         Content-Type: {mime}\r\n\
+                                         Content-Length: {}\r\n\
+                                         Accept-Ranges: bytes\r\n\
+                                         Connection: {conn_hdr}\r\n\r\n",
+                                        bytes.len()
+                                    );
+                                    stream
+                                        .write_all(resp.as_bytes())
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                                }
+                            }
+                            Err(e) if e.contains("not connected") || e.contains("timeout") => {
+                                write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+                            }
+                            Err(_) => {
+                                write_simple(stream, "404 Not Found", conn_hdr).await?;
                             }
                         }
-                        Err(e) if e.contains("not connected") || e.contains("timeout") => {
-                            write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
-                        }
-                        Err(_) => {
-                            write_simple(stream, "404 Not Found", conn_hdr).await?;
+                    } else {
+                        match client.open_document_stream(&qa_path).await {
+                            Ok(rx) => {
+                                let ok = stream_chunked_document(stream, &mime, conn_hdr, rx).await?;
+                                if !ok {
+                                    return Ok(());
+                                }
+                            }
+                            Err(_) => {
+                                write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+                            }
                         }
                     }
                 }
@@ -779,6 +799,82 @@ async fn handle_connection(stream: TcpStream, client: QuickAccessClient) -> Resu
             return Ok(());
         }
     }
+}
+
+async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let hdr = format!("{:x}\r\n", data.len());
+    stream
+        .write_all(hdr.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.write_all(data).await.map_err(|e| e.to_string())?;
+    stream.write_all(b"\r\n").await.map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+/// Stream a QuickAccess `OpenDocument` channel as HTTP/1.1 `Transfer-Encoding: chunked`.
+/// Returns `Ok(true)` if the connection remains usable for keep-alive, or `Ok(false)` when
+/// the socket must be closed (either because a streamed response used `Connection: close`
+/// or because a mid-stream failure aborted before the terminal `0\r\n\r\n` chunk).
+async fn stream_chunked_document(
+    stream: &mut TcpStream,
+    mime: &str,
+    conn_hdr: &str,
+    mut rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+) -> Result<bool, String> {
+    // Wait for first chunk (or immediate EOF for empty files) before committing to 200 OK.
+    let first = match tokio::time::timeout(OPEN_DOC_IDLE_TIMEOUT, rx.recv()).await {
+        Ok(Some(Ok(chunk))) => Some(chunk),
+        Ok(Some(Err(e))) => {
+            if e.contains("not connected") || e.contains("timeout") || e.contains("disconnected") {
+                write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+            } else {
+                write_simple(stream, "404 Not Found", conn_hdr).await?;
+            }
+            return Ok(true);
+        }
+        Ok(None) => None,
+        Err(_) => {
+            write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+            return Ok(true);
+        }
+    };
+
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {mime}\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(chunk) = first {
+        write_http_chunk(stream, &chunk).await?;
+        loop {
+            match tokio::time::timeout(OPEN_DOC_IDLE_TIMEOUT, rx.recv()).await {
+                Ok(Some(Ok(c))) => write_http_chunk(stream, &c).await?,
+                Ok(Some(Err(_))) | Err(_) => {
+                    // Abort without writing the terminal 0-length chunk so HTTP clients
+                    // treat the truncated stream as an error instead of saving partial data.
+                    return Ok(false);
+                }
+                Ok(None) => break,
+            }
+        }
+    }
+
+    stream
+        .write_all(b"0\r\n\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+    Ok(false)
 }
 
 async fn write_simple(stream: &mut TcpStream, status: &str, conn_hdr: &str) -> Result<(), String> {
@@ -1062,5 +1158,54 @@ mod tests {
         let xml = render_multistatus(&[("/DCIM".into(), doc)]);
         assert!(xml.contains("<D:href>/DCIM/</D:href>"));
         assert!(xml.contains("<D:collection/>"));
+    }
+
+    #[tokio::test]
+    async fn webdav_chunked_stream_completes_and_aborts_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1) Multi-chunk success
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(Ok(b"hello ".to_vec())).await.unwrap();
+            tx.send(Ok(b"world!".to_vec())).await.unwrap();
+            drop(tx);
+            let keep_alive = stream_chunked_document(&mut s, "application/octet-stream", "keep-alive", rx)
+                .await
+                .unwrap();
+            assert!(!keep_alive);
+            drop(s);
+
+            // 2) Mid-stream error omits terminal 0-length chunk
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (tx2, rx2) = mpsc::channel(4);
+            tx2.send(Ok(b"partial".to_vec())).await.unwrap();
+            tx2.send(Err("disconnected".into())).await.unwrap();
+            drop(tx2);
+            let keep_alive2 = stream_chunked_document(&mut s2, "application/octet-stream", "keep-alive", rx2)
+                .await
+                .unwrap();
+            assert!(!keep_alive2);
+            drop(s2);
+        });
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let mut resp1 = Vec::new();
+        c1.read_to_end(&mut resp1).await.unwrap();
+        let text1 = String::from_utf8(resp1).unwrap();
+        assert!(text1.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text1.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(text1.ends_with("6\r\nhello \r\n6\r\nworld!\r\n0\r\n\r\n"));
+
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let mut resp2 = Vec::new();
+        c2.read_to_end(&mut resp2).await.unwrap();
+        let text2 = String::from_utf8(resp2).unwrap();
+        assert!(text2.contains("7\r\npartial\r\n"));
+        assert!(!text2.ends_with("0\r\n\r\n"));
+
+        srv.await.unwrap();
     }
 }

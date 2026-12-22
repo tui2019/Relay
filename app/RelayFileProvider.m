@@ -244,9 +244,21 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
 
 #pragma mark - RelayFileProvider (NSFileProviderReplicatedExtension)
 
-@interface RelayFileProvider : NSObject <NSFileProviderReplicatedExtension>
+@interface RelayDownloadRecord : NSObject
+@property (nonatomic, strong) NSProgress *progress;
+@property (nonatomic, strong) RelayItem *item;
+@property (nonatomic, strong, nullable) NSURL *destURL;
+@property (nonatomic, strong, nullable) NSError *moveError;
+@property (nonatomic, copy) void (^completion)(NSURL * _Nullable, NSFileProviderItem _Nullable, NSError * _Nullable);
+@end
+
+@implementation RelayDownloadRecord
+@end
+
+@interface RelayFileProvider : NSObject <NSFileProviderReplicatedExtension, NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSFileProviderDomain *domain;
 @property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, RelayDownloadRecord *> *activeDownloads;
 @end
 
 @implementation RelayFileProvider
@@ -255,16 +267,20 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
     self = [super init];
     if (self) {
         _domain = domain;
+        _activeDownloads = [NSMutableDictionary dictionary];
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 20.0;
-        cfg.timeoutIntervalForResource = 120.0;
-        _session = [NSURLSession sessionWithConfiguration:cfg];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 600.0;
+        _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
     }
     return self;
 }
 
 - (void)invalidate {
     [self.session invalidateAndCancel];
+    @synchronized (self.activeDownloads) {
+        [self.activeDownloads removeAllObjects];
+    }
 }
 
 - (NSString *)rootDisplayName {
@@ -362,7 +378,7 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
                                  completionHandler:(void (^)(NSURL * _Nullable, NSFileProviderItem _Nullable, NSError * _Nullable))completionHandler {
     (void)requestedVersion;
     (void)request;
-    NSProgress *progress = [NSProgress progressWithTotalUnitCount:2];
+    NSProgress *progress = [NSProgress progressWithTotalUnitCount:100];
     NSString *qaPath = pathFromIdentifier(itemIdentifier);
     NSString *readUrlStr = [NSString stringWithFormat:@"%@/_api/read?path=%@",
                             kDaemonBaseURL, urlEncodeQueryValue(qaPath)];
@@ -372,33 +388,116 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
             completionHandler(nil, nil, serr ?: fpErrorForHTTP(404, nil));
             return;
         }
-        progress.completedUnitCount = 1;
-        NSURLSessionDownloadTask *dlTask =
-            [self.session downloadTaskWithURL:[NSURL URLWithString:readUrlStr]
-                            completionHandler:^(NSURL *location, NSURLResponse *rresp, NSError *rerr) {
-                                progress.completedUnitCount = 2;
-                                NSInteger rstatus = [rresp isKindOfClass:[NSHTTPURLResponse class]]
-                                                        ? ((NSHTTPURLResponse *)rresp).statusCode
-                                                        : 0;
-                                if (rerr || rstatus != 200 || !location) {
-                                    completionHandler(nil, nil, fpErrorForHTTP(rstatus, rerr));
-                                    return;
-                                }
-                                NSString *tmpName = [NSString stringWithFormat:@"relay-%@-%@",
-                                                     [[NSUUID UUID] UUIDString],
-                                                     item.filename ?: @"file"];
-                                NSURL *dest = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:tmpName]];
-                                NSError *mvErr = nil;
-                                [[NSFileManager defaultManager] moveItemAtURL:location toURL:dest error:&mvErr];
-                                if (mvErr) {
-                                    completionHandler(nil, nil, mvErr);
-                                    return;
-                                }
-                                completionHandler(dest, item, nil);
-                            }];
+        if (progress.isCancelled) {
+            completionHandler(nil, nil, [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+            return;
+        }
+
+        int64_t expectedBytes = item.documentSize ? item.documentSize.longLongValue : 0;
+        progress.totalUnitCount = expectedBytes > 0 ? expectedBytes : 1;
+        progress.completedUnitCount = 0;
+
+        NSURLSessionDownloadTask *dlTask = [self.session downloadTaskWithURL:[NSURL URLWithString:readUrlStr]];
+        RelayDownloadRecord *rec = [[RelayDownloadRecord alloc] init];
+        rec.progress = progress;
+        rec.item = item;
+        rec.completion = completionHandler;
+
+        @synchronized (self.activeDownloads) {
+            self.activeDownloads[@(dlTask.taskIdentifier)] = rec;
+        }
+        __weak NSURLSessionDownloadTask *weakTask = dlTask;
+        progress.cancellationHandler = ^{
+            [weakTask cancel];
+        };
         [dlTask resume];
     }];
     return progress;
+}
+
+#pragma mark - NSURLSessionDownloadDelegate
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    (void)session;
+    (void)bytesWritten;
+    RelayDownloadRecord *rec = nil;
+    @synchronized (self.activeDownloads) {
+        rec = self.activeDownloads[@(downloadTask.taskIdentifier)];
+    }
+    if (!rec) return;
+    if (totalBytesExpectedToWrite > 0 && rec.progress.totalUnitCount != totalBytesExpectedToWrite) {
+        rec.progress.totalUnitCount = totalBytesExpectedToWrite;
+    }
+    if (rec.progress.totalUnitCount > 0) {
+        rec.progress.completedUnitCount = MIN(totalBytesWritten, rec.progress.totalUnitCount);
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    (void)session;
+    RelayDownloadRecord *rec = nil;
+    @synchronized (self.activeDownloads) {
+        rec = self.activeDownloads[@(downloadTask.taskIdentifier)];
+    }
+    if (!rec) return;
+
+    NSInteger status = [downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]
+                           ? ((NSHTTPURLResponse *)downloadTask.response).statusCode
+                           : 0;
+    if (status != 200 || !location) {
+        rec.moveError = fpErrorForHTTP(status, nil);
+        return;
+    }
+    NSString *tmpName = [NSString stringWithFormat:@"relay-%@-%@",
+                         [[NSUUID UUID] UUIDString],
+                         rec.item.filename ?: @"file"];
+    NSURL *dest = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:tmpName]];
+    NSError *mvErr = nil;
+    [[NSFileManager defaultManager] moveItemAtURL:location toURL:dest error:&mvErr];
+    if (mvErr) {
+        rec.moveError = mvErr;
+    } else {
+        rec.destURL = dest;
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(nullable NSError *)error {
+    (void)session;
+    RelayDownloadRecord *rec = nil;
+    @synchronized (self.activeDownloads) {
+        rec = self.activeDownloads[@(task.taskIdentifier)];
+        [self.activeDownloads removeObjectForKey:@(task.taskIdentifier)];
+    }
+    if (!rec) return;
+
+    if (error) {
+        if (rec.destURL) {
+            [[NSFileManager defaultManager] removeItemAtURL:rec.destURL error:nil];
+        }
+        if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+            rec.completion(nil, nil, [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+        } else {
+            NSInteger status = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+                                   ? ((NSHTTPURLResponse *)task.response).statusCode
+                                   : 0;
+            rec.completion(nil, nil, fpErrorForHTTP(status, error));
+        }
+        return;
+    }
+    if (rec.moveError || !rec.destURL) {
+        rec.completion(nil, nil, rec.moveError ?: fpErrorForHTTP(500, nil));
+        return;
+    }
+    rec.progress.completedUnitCount = rec.progress.totalUnitCount;
+    rec.completion(rec.destURL, rec.item, nil);
 }
 
 - (NSProgress *)createItemBasedOnTemplate:(NSFileProviderItem)itemTemplate

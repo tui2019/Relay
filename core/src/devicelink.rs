@@ -546,6 +546,19 @@ impl DeviceLinkSession {
         }
     }
 
+    pub fn build_cancel(request_id: i64, reason: &str) -> DeviceLinkPacket {
+        DeviceLinkPacket {
+            body: Some(device_link_packet::Body::Cancel(DeviceLinkCancel {
+                request_id: Some(request_id),
+                error_message: if reason.is_empty() {
+                    None
+                } else {
+                    Some(reason.to_string())
+                },
+            })),
+        }
+    }
+
     pub fn handle_incoming(&mut self, wire: &[u8]) -> Result<Option<DeviceLinkEvent>, DeviceLinkError> {
         let pkt = DeviceLinkPacket::decode(wire)?;
         let Some(body) = pkt.body else {

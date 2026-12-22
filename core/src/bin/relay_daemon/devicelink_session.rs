@@ -290,6 +290,7 @@ pub(crate) async fn run_devicelink_session(
     let _ = conn.child.kill().await; // BLE is now 100% free!
     drop(ble_guard);
     let tcp = tcp.ok_or("No WIFI_LAN upgrade received (phone not on same Wi-Fi LAN?)")?;
+    let _ = tcp.set_nodelay(true);
     let peer_lan_addr = tcp.peer_addr().ok();
     *did_connect_tcp = true;
 
@@ -514,13 +515,13 @@ pub(crate) async fn run_devicelink_session(
                             }
                         }
                     }
-                    QuickAccessRpc::OpenDocument { path, reply } => {
+                    QuickAccessRpc::OpenDocument { path, chunks } => {
                         let (rid, pkt) = dl_session.build_unary_request(
                             SERVICE_QUICK_ACCESS,
                             "OpenDocument",
                             build_path_request(&path),
                         );
-                        qa_pending.insert(rid, PendingQaRpc::OpenDoc(Vec::new(), reply));
+                        qa_pending.insert(rid, PendingQaRpc::OpenDoc(chunks));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
                             if write_framed_half(&mut tcp_write, &enc).await.is_err() {
                                 break;
@@ -1008,6 +1009,7 @@ pub(crate) async fn run_devicelink_session(
                                     }
                                     if let Some(pending) = qa_pending.remove(&request_id) {
                                         let err = format!("DeviceLink cancelled: {reason}");
+                                        log_msg(format!("QuickAccess RPC {request_id} cancelled by phone: {reason}"));
                                         match pending {
                                             PendingQaRpc::GetDoc(tx)
                                             | PendingQaRpc::DocMutation(tx) => {
@@ -1016,8 +1018,8 @@ pub(crate) async fn run_devicelink_session(
                                             PendingQaRpc::GetChildren(_, tx) => {
                                                 let _ = tx.send(Err(err));
                                             }
-                                            PendingQaRpc::OpenDoc(_, tx) => {
-                                                let _ = tx.send(Err(err));
+                                            PendingQaRpc::OpenDoc(tx) => {
+                                                let _ = tx.try_send(Err(err));
                                             }
                                             PendingQaRpc::BoolMutation(tx) => {
                                                 let _ = tx.send(Err(err));
@@ -1292,18 +1294,47 @@ pub(crate) async fn run_devicelink_session(
                                                     qa_pending.insert(request_id, PendingQaRpc::GetChildren(list, tx));
                                                 }
                                             }
-                                            PendingQaRpc::OpenDoc(mut buf, tx) => {
+                                            PendingQaRpc::OpenDoc(tx) => {
+                                                let mut stream_alive = true;
                                                 if !data.is_empty() {
                                                     if let Ok(ch) = OpenDocumentChunk::decode(data.as_slice()) {
                                                         if let Some(c) = ch.chunk.and_then(|c| c.data) {
-                                                            buf.extend_from_slice(&c);
+                                                            if !c.is_empty() {
+                                                                match tx.try_send(Ok(c)) {
+                                                                    Ok(()) => {}
+                                                                    Err(mpsc::error::TrySendError::Full(val)) => {
+                                                                        if tokio::time::timeout(
+                                                                            Duration::from_secs(5),
+                                                                            tx.send(val),
+                                                                        )
+                                                                        .await
+                                                                        .is_err()
+                                                                        {
+                                                                            stream_alive = false;
+                                                                        }
+                                                                    }
+                                                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                                        stream_alive = false;
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
-                                                if is_stream_end {
-                                                    let _ = tx.send(Ok(buf));
-                                                } else {
-                                                    qa_pending.insert(request_id, PendingQaRpc::OpenDoc(buf, tx));
+                                                if !stream_alive {
+                                                    if !is_stream_end {
+                                                        let cancel_pkt = DeviceLinkSession::build_cancel(
+                                                            request_id,
+                                                            "client cancelled",
+                                                        );
+                                                        for enc in send_dl(&mut d2d, &mut next_payload_id, cancel_pkt) {
+                                                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                } else if !is_stream_end {
+                                                    qa_pending.insert(request_id, PendingQaRpc::OpenDoc(tx));
                                                 }
                                             }
                                             PendingQaRpc::DocMutation(tx) => {
@@ -1359,8 +1390,8 @@ pub(crate) async fn run_devicelink_session(
             PendingQaRpc::GetChildren(_, tx) => {
                 let _ = tx.send(Err("DeviceLink disconnected".into()));
             }
-            PendingQaRpc::OpenDoc(_, tx) => {
-                let _ = tx.send(Err("DeviceLink disconnected".into()));
+            PendingQaRpc::OpenDoc(tx) => {
+                let _ = tx.try_send(Err("DeviceLink disconnected".into()));
             }
             PendingQaRpc::BoolMutation(tx) => {
                 let _ = tx.send(Err("DeviceLink disconnected".into()));

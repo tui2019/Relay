@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct CredentialsFile {
@@ -412,7 +412,7 @@ pub(crate) enum PendingQaRpc {
         Vec<QuickAccessDocument>,
         oneshot::Sender<Result<Vec<QuickAccessDocument>, String>>,
     ),
-    OpenDoc(Vec<u8>, oneshot::Sender<Result<Vec<u8>, String>>),
+    OpenDoc(mpsc::Sender<Result<Vec<u8>, String>>),
     DocMutation(oneshot::Sender<Result<QuickAccessDocument, String>>),
     BoolMutation(oneshot::Sender<Result<(), String>>),
 }
