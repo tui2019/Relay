@@ -460,7 +460,7 @@
         }
     }];
 
-    if (a.hotspotActive || a.hotspotAvailable) {
+    if (a.hotspotActive || (a.hotspotAvailable && !a.deviceLinkConnected)) {
         BOOL active = a.hotspotActive;
         [specs addObject:@{
             @"icon": @"personalhotspot",
