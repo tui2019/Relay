@@ -744,24 +744,28 @@ didCompleteWithError:(nullable NSError *)error {
         return progress;
     }
 
-    // Clamp to 32..192 px: Android encodes thumbnails as WEBP_LOSSLESS (~55 KB at 192px vs ~200 KB at 256px).
-    NSInteger reqW = (NSInteger)llround(size.width > 0 ? size.width : 192.0);
-    NSInteger reqH = (NSInteger)llround(size.height > 0 ? size.height : 192.0);
-    reqW = MIN(MAX(reqW, 32), 192);
-    reqH = MIN(MAX(reqH, 32), 192);
+    // Clamp to 32..96 px: Android encodes thumbnails as WEBP_LOSSLESS (~15 KB / ~60 ms at 96px vs
+    // ~90 KB / ~400 ms at 192px), keeping large Finder photo batches well inside QuickLook's timeout.
+    NSInteger reqW = (NSInteger)llround(size.width > 0 ? size.width : 96.0);
+    NSInteger reqH = (NSInteger)llround(size.height > 0 ? size.height : 96.0);
+    reqW = MIN(MAX(reqW, 32), 96);
+    reqH = MIN(MAX(reqH, 32), 96);
 
     NSObject *lock = [[NSObject alloc] init];
     __block BOOL finished = NO;
-    __block NSURLSessionDataTask *activeTask = nil;
-    __block void (^fetchAtIndex)(NSUInteger) = nil;
+    __block NSUInteger nextIndex = 0;
+    __block NSUInteger completedCount = 0;
+    const NSUInteger totalCount = itemIdentifiers.count;
+    NSMutableSet<NSURLSessionDataTask *> *activeTasks = [NSMutableSet set];
+    __block void (^pumpNext)(void) = nil;
 
     void (^finishOnce)(NSError * _Nullable) = ^(NSError * _Nullable err) {
         BOOL shouldCall = NO;
         @synchronized (lock) {
             if (!finished) {
                 finished = YES;
-                activeTask = nil;
-                fetchAtIndex = nil;
+                [activeTasks removeAllObjects];
+                pumpNext = nil;
                 shouldCall = YES;
             }
         }
@@ -771,82 +775,109 @@ didCompleteWithError:(nullable NSError *)error {
     };
 
     progress.cancellationHandler = ^{
-        NSURLSessionDataTask *taskToCancel = nil;
+        NSArray<NSURLSessionDataTask *> *toCancel = nil;
         @synchronized (lock) {
-            taskToCancel = activeTask;
-            activeTask = nil;
+            toCancel = [activeTasks allObjects];
+            [activeTasks removeAllObjects];
         }
-        [taskToCancel cancel];
+        for (NSURLSessionDataTask *t in toCancel) {
+            [t cancel];
+        }
         finishOnce([NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
     };
 
-    // Fetch thumbnails sequentially so large photo folders never starve full file downloads.
+    // Bounded concurrency (up to 4 parallel workers) lets Android decode JPEGs across cores
+    // while keeping QuickAccess responsive for full file downloads.
     __weak typeof(self) weakSelf = self;
-    void (^fetchStep)(NSUInteger) = ^(NSUInteger idx) {
+    void (^pumpImpl)(void) = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) {
             finishOnce(nil);
-            fetchAtIndex = nil;
             return;
         }
-        @synchronized (lock) {
-            if (finished) {
-                fetchAtIndex = nil;
-                return;
+        for (;;) {
+            NSFileProviderItemIdentifier ident = nil;
+            @synchronized (lock) {
+                if (finished || nextIndex >= totalCount) {
+                    return;
+                }
+                ident = itemIdentifiers[nextIndex++];
             }
-        }
-        if (idx >= itemIdentifiers.count) {
-            finishOnce(nil);
-            fetchAtIndex = nil;
-            return;
-        }
 
-        NSFileProviderItemIdentifier ident = itemIdentifiers[idx];
-        NSString *qaPath = pathFromIdentifier(ident);
-        if ([ident isEqualToString:NSFileProviderRootContainerItemIdentifier] || !isThumbnailImagePath(qaPath)) {
-            perThumbnailCompletionHandler(ident, nil, nil);
-            progress.completedUnitCount = (int64_t)(idx + 1);
-            if (fetchAtIndex) fetchAtIndex(idx + 1);
-            return;
-        }
-
-        NSString *urlStr = [NSString stringWithFormat:@"%@/_api/thumb?path=%@&w=%ld&h=%ld",
-                            kDaemonBaseURL, urlEncodeQueryValue(qaPath), (long)reqW, (long)reqH];
-        NSURLSessionDataTask *task =
-            [strongSelf.session dataTaskWithURL:[NSURL URLWithString:urlStr]
-                              completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                                  @synchronized (lock) {
-                                      if (finished) return;
-                                      activeTask = nil;
-                                  }
-                                  NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
-                                                         ? ((NSHTTPURLResponse *)response).statusCode
-                                                         : 0;
-                                  if (!error && status == 200 && data.length > 0) {
-                                      NSData *jpeg = convertThumbnailToJPEG(data);
-                                      perThumbnailCompletionHandler(ident, jpeg, nil);
-                                  } else if (status == 204 || status == 404) {
-                                      perThumbnailCompletionHandler(ident, nil, nil);
-                                  } else {
-                                      perThumbnailCompletionHandler(ident, nil, fpErrorForHTTP(status, error));
-                                  }
-                                  progress.completedUnitCount = (int64_t)(idx + 1);
-                                  if (fetchAtIndex) fetchAtIndex(idx + 1);
-                              }];
-        @synchronized (lock) {
-            if (finished) {
-                [task cancel];
-                fetchAtIndex = nil;
-                return;
+            NSString *qaPath = pathFromIdentifier(ident);
+            if ([ident isEqualToString:NSFileProviderRootContainerItemIdentifier] || !isThumbnailImagePath(qaPath)) {
+                perThumbnailCompletionHandler(ident, nil, nil);
+                BOOL allDone = NO;
+                @synchronized (lock) {
+                    completedCount++;
+                    progress.completedUnitCount = (int64_t)completedCount;
+                    allDone = (completedCount >= totalCount);
+                }
+                if (allDone) {
+                    finishOnce(nil);
+                    return;
+                }
+                continue;
             }
-            activeTask = task;
+
+            NSString *urlStr = [NSString stringWithFormat:@"%@/_api/thumb?path=%@&w=%ld&h=%ld",
+                                kDaemonBaseURL, urlEncodeQueryValue(qaPath), (long)reqW, (long)reqH];
+            __block NSURLSessionDataTask *task = nil;
+            task = [strongSelf.session dataTaskWithURL:[NSURL URLWithString:urlStr]
+                                     completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                                         BOOL isDone = NO;
+                                         @synchronized (lock) {
+                                             if (finished) return;
+                                             if (task) [activeTasks removeObject:task];
+                                         }
+                                         NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                                                                ? ((NSHTTPURLResponse *)response).statusCode
+                                                                : 0;
+                                         if (!error && status == 200 && data.length > 0) {
+                                             NSData *jpeg = convertThumbnailToJPEG(data);
+                                             perThumbnailCompletionHandler(ident, jpeg, nil);
+                                         } else if (status == 204 || status == 404) {
+                                             perThumbnailCompletionHandler(ident, nil, nil);
+                                         } else {
+                                             perThumbnailCompletionHandler(ident, nil, fpErrorForHTTP(status, error));
+                                         }
+                                         void (^nextBlock)(void) = nil;
+                                         @synchronized (lock) {
+                                             completedCount++;
+                                             progress.completedUnitCount = (int64_t)completedCount;
+                                             isDone = (completedCount >= totalCount);
+                                             nextBlock = isDone ? nil : pumpNext;
+                                         }
+                                         if (isDone) {
+                                             finishOnce(nil);
+                                         } else if (nextBlock) {
+                                             nextBlock();
+                                         }
+                                     }];
+            @synchronized (lock) {
+                if (finished) {
+                    [task cancel];
+                    return;
+                }
+                [activeTasks addObject:task];
+            }
+            [task resume];
+            return;
         }
-        [task resume];
     };
-    fetchAtIndex = fetchStep;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (fetchAtIndex) fetchAtIndex(0);
-    });
+    pumpNext = pumpImpl;
+
+    const NSUInteger workers = MIN((NSUInteger)4, totalCount);
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    for (NSUInteger i = 0; i < workers; i++) {
+        dispatch_async(q, ^{
+            void (^fn)(void) = nil;
+            @synchronized (lock) {
+                fn = pumpNext;
+            }
+            if (fn) fn();
+        });
+    }
     return progress;
 }
 
