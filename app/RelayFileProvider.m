@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <FileProvider/FileProvider.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 static NSString *const kDaemonBaseURL = @"http://127.0.0.1:48921";
 
@@ -31,6 +33,41 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
     return [NSError errorWithDomain:NSFileProviderErrorDomain
                                code:NSFileProviderErrorServerUnreachable
                            userInfo:nil];
+}
+
+static BOOL isThumbnailImagePath(NSString *path) {
+    NSString *ext = path.pathExtension;
+    if (ext.length == 0) return NO;
+    UTType *t = [UTType typeWithFilenameExtension:ext];
+    return t != nil && [t conformsToType:UTTypeImage];
+}
+
+/// Convert the phone's `WEBP_LOSSLESS` thumbnail blob into compact JPEG data for Finder.
+static NSData * _Nullable convertThumbnailToJPEG(NSData *rawData) {
+    if (rawData.length == 0) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)rawData, NULL);
+    if (!src) return nil;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!img) return nil;
+
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)out,
+        (__bridge CFStringRef)UTTypeJPEG.identifier,
+        1,
+        NULL
+    );
+    if (dst) {
+        NSDictionary *opts = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(0.85) };
+        CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)opts);
+        BOOL ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        return ok && out.length > 0 ? out : nil;
+    }
+    CGImageRelease(img);
+    return nil;
 }
 
 #pragma mark - RelayItem
@@ -255,7 +292,7 @@ static NSError *fpErrorForHTTP(NSInteger statusCode, NSError *netErr) {
 @implementation RelayDownloadRecord
 @end
 
-@interface RelayFileProvider : NSObject <NSFileProviderReplicatedExtension, NSURLSessionDownloadDelegate>
+@interface RelayFileProvider : NSObject <NSFileProviderReplicatedExtension, NSFileProviderThumbnailing, NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSFileProviderDomain *domain;
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, RelayDownloadRecord *> *activeDownloads;
@@ -691,6 +728,125 @@ didCompleteWithError:(nullable NSError *)error {
                             completionHandler(nil);
                         }];
     [task resume];
+    return progress;
+}
+
+#pragma mark - NSFileProviderThumbnailing
+
+- (NSProgress *)fetchThumbnailsForItemIdentifiers:(NSArray<NSFileProviderItemIdentifier> *)itemIdentifiers
+                                    requestedSize:(CGSize)size
+                    perThumbnailCompletionHandler:(void (^)(NSFileProviderItemIdentifier identifier, NSData * _Nullable imageData, NSError * _Nullable error))perThumbnailCompletionHandler
+                                completionHandler:(void (^)(NSError * _Nullable error))completionHandler {
+    NSProgress *progress = [NSProgress progressWithTotalUnitCount:MAX((int64_t)itemIdentifiers.count, 1)];
+    if (itemIdentifiers.count == 0) {
+        progress.completedUnitCount = 1;
+        completionHandler(nil);
+        return progress;
+    }
+
+    // Clamp to 32..192 px: Android encodes thumbnails as WEBP_LOSSLESS (~55 KB at 192px vs ~200 KB at 256px).
+    NSInteger reqW = (NSInteger)llround(size.width > 0 ? size.width : 192.0);
+    NSInteger reqH = (NSInteger)llround(size.height > 0 ? size.height : 192.0);
+    reqW = MIN(MAX(reqW, 32), 192);
+    reqH = MIN(MAX(reqH, 32), 192);
+
+    NSObject *lock = [[NSObject alloc] init];
+    __block BOOL finished = NO;
+    __block NSURLSessionDataTask *activeTask = nil;
+    __block void (^fetchAtIndex)(NSUInteger) = nil;
+
+    void (^finishOnce)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+        BOOL shouldCall = NO;
+        @synchronized (lock) {
+            if (!finished) {
+                finished = YES;
+                activeTask = nil;
+                fetchAtIndex = nil;
+                shouldCall = YES;
+            }
+        }
+        if (shouldCall) {
+            completionHandler(err);
+        }
+    };
+
+    progress.cancellationHandler = ^{
+        NSURLSessionDataTask *taskToCancel = nil;
+        @synchronized (lock) {
+            taskToCancel = activeTask;
+            activeTask = nil;
+        }
+        [taskToCancel cancel];
+        finishOnce([NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+    };
+
+    // Fetch thumbnails sequentially so large photo folders never starve full file downloads.
+    __weak typeof(self) weakSelf = self;
+    void (^fetchStep)(NSUInteger) = ^(NSUInteger idx) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            finishOnce(nil);
+            fetchAtIndex = nil;
+            return;
+        }
+        @synchronized (lock) {
+            if (finished) {
+                fetchAtIndex = nil;
+                return;
+            }
+        }
+        if (idx >= itemIdentifiers.count) {
+            finishOnce(nil);
+            fetchAtIndex = nil;
+            return;
+        }
+
+        NSFileProviderItemIdentifier ident = itemIdentifiers[idx];
+        NSString *qaPath = pathFromIdentifier(ident);
+        if ([ident isEqualToString:NSFileProviderRootContainerItemIdentifier] || !isThumbnailImagePath(qaPath)) {
+            perThumbnailCompletionHandler(ident, nil, nil);
+            progress.completedUnitCount = (int64_t)(idx + 1);
+            if (fetchAtIndex) fetchAtIndex(idx + 1);
+            return;
+        }
+
+        NSString *urlStr = [NSString stringWithFormat:@"%@/_api/thumb?path=%@&w=%ld&h=%ld",
+                            kDaemonBaseURL, urlEncodeQueryValue(qaPath), (long)reqW, (long)reqH];
+        NSURLSessionDataTask *task =
+            [strongSelf.session dataTaskWithURL:[NSURL URLWithString:urlStr]
+                              completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                                  @synchronized (lock) {
+                                      if (finished) return;
+                                      activeTask = nil;
+                                  }
+                                  NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                                                         ? ((NSHTTPURLResponse *)response).statusCode
+                                                         : 0;
+                                  if (!error && status == 200 && data.length > 0) {
+                                      NSData *jpeg = convertThumbnailToJPEG(data);
+                                      perThumbnailCompletionHandler(ident, jpeg, nil);
+                                  } else if (status == 204 || status == 404) {
+                                      perThumbnailCompletionHandler(ident, nil, nil);
+                                  } else {
+                                      perThumbnailCompletionHandler(ident, nil, fpErrorForHTTP(status, error));
+                                  }
+                                  progress.completedUnitCount = (int64_t)(idx + 1);
+                                  if (fetchAtIndex) fetchAtIndex(idx + 1);
+                              }];
+        @synchronized (lock) {
+            if (finished) {
+                [task cancel];
+                fetchAtIndex = nil;
+                return;
+            }
+            activeTask = task;
+        }
+        [task resume];
+    };
+    fetchAtIndex = fetchStep;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (fetchAtIndex) fetchAtIndex(0);
+    });
     return progress;
 }
 

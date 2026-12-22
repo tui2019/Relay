@@ -29,6 +29,12 @@ pub enum QuickAccessRpc {
         path: String,
         chunks: mpsc::Sender<Result<Vec<u8>, String>>,
     },
+    GetThumbnail {
+        path: String,
+        width: u32,
+        height: u32,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
     CreateDocument {
         parent_path: String,
         display_name: String,
@@ -208,6 +214,31 @@ impl QuickAccessClient {
                 Err(_) => return Err("QuickAccess OpenDocument timeout".to_string()),
             }
         }
+    }
+
+    pub async fn get_thumbnail(
+        &self,
+        path: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if !self.is_connected() {
+            return Err("DeviceLink not connected".to_string());
+        }
+        let (rtx, rrx) = oneshot::channel();
+        self.tx
+            .send(QuickAccessRpc::GetThumbnail {
+                path: path.to_string(),
+                width,
+                height,
+                reply: rtx,
+            })
+            .await
+            .map_err(|_| "DeviceLink not connected".to_string())?;
+        tokio::time::timeout(Duration::from_secs(12), rrx)
+            .await
+            .map_err(|_| "QuickAccess GetThumbnail timeout".to_string())?
+            .map_err(|_| "DeviceLink closed".to_string())?
     }
 
     pub async fn create_document(
@@ -476,6 +507,46 @@ async fn handle_connection(stream: TcpStream, client: QuickAccessClient) -> Resu
                         }
                         Err(_) => {
                             write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+                        }
+                    }
+                }
+                ("GET", "/_api/thumb") => {
+                    let w = query_str
+                        .and_then(|q| extract_query_param(q, "w"))
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(256)
+                        .clamp(32, 512);
+                    let h = query_str
+                        .and_then(|q| extract_query_param(q, "h"))
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(256)
+                        .clamp(32, 512);
+                    match client.get_thumbnail(&qa_path, w, h).await {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Type: image/webp\r\n\
+                                 Content-Length: {}\r\n\
+                                 Connection: {conn_hdr}\r\n\r\n",
+                                bytes.len()
+                            );
+                            stream
+                                .write_all(resp.as_bytes())
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            stream
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(_) => {
+                            write_simple(stream, "204 No Content", conn_hdr).await?;
+                        }
+                        Err(e) if e.contains("not connected") || e.contains("timeout") => {
+                            write_simple(stream, "503 Service Unavailable", conn_hdr).await?;
+                        }
+                        Err(_) => {
+                            write_simple(stream, "404 Not Found", conn_hdr).await?;
                         }
                     }
                 }

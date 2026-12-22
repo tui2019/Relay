@@ -33,8 +33,9 @@ use relay_core::notifications::{build_dismiss, build_quick_reply, NotificationSy
 use relay_core::presence::DerivedPresenceKey;
 use relay_core::quickaccess::{
     build_create_request, build_move_request, build_path_request, build_rename_request,
-    build_write_stream_messages, DocumentMutationResponse, GetDocumentResponse, OpenDocumentChunk,
-    QuickAccessDocument, SimpleBoolResponse,
+    build_thumbnail_request, build_write_stream_messages, DocumentMutationResponse,
+    GetDocumentResponse, GetThumbnailResponse, OpenDocumentChunk, QuickAccessDocument,
+    SimpleBoolResponse,
 };
 use relay_core::ukey2::D2DConnectionContext;
 use relay_core::weave::{build_ble_v2_data, SERVICE_ID_DTDI};
@@ -522,6 +523,24 @@ pub(crate) async fn run_devicelink_session(
                             build_path_request(&path),
                         );
                         qa_pending.insert(rid, PendingQaRpc::OpenDoc(chunks));
+                        for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
+                            if write_framed_half(&mut tcp_write, &enc).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    QuickAccessRpc::GetThumbnail {
+                        path,
+                        width,
+                        height,
+                        reply,
+                    } => {
+                        let (rid, pkt) = dl_session.build_unary_request(
+                            SERVICE_QUICK_ACCESS,
+                            "GetThumbnail",
+                            build_thumbnail_request(&path, width, height),
+                        );
+                        qa_pending.insert(rid, PendingQaRpc::GetThumbnail(reply));
                         for enc in send_dl(&mut d2d, &mut next_payload_id, pkt) {
                             if write_framed_half(&mut tcp_write, &enc).await.is_err() {
                                 break;
@@ -1021,6 +1040,9 @@ pub(crate) async fn run_devicelink_session(
                                             PendingQaRpc::OpenDoc(tx) => {
                                                 let _ = tx.try_send(Err(err));
                                             }
+                                            PendingQaRpc::GetThumbnail(tx) => {
+                                                let _ = tx.send(Err(err));
+                                            }
                                             PendingQaRpc::BoolMutation(tx) => {
                                                 let _ = tx.send(Err(err));
                                             }
@@ -1337,6 +1359,20 @@ pub(crate) async fn run_devicelink_session(
                                                     qa_pending.insert(request_id, PendingQaRpc::OpenDoc(tx));
                                                 }
                                             }
+                                            PendingQaRpc::GetThumbnail(tx) => {
+                                                if data.is_empty() && !is_stream_end {
+                                                    qa_pending.insert(request_id, PendingQaRpc::GetThumbnail(tx));
+                                                } else {
+                                                    match GetThumbnailResponse::decode(data.as_slice()) {
+                                                        Ok(resp) => {
+                                                            let _ = tx.send(Ok(resp.thumbnail.unwrap_or_default()));
+                                                        }
+                                                        Err(e) => {
+                                                            let _ = tx.send(Err(format!("GetThumbnail decode: {e}")));
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             PendingQaRpc::DocMutation(tx) => {
                                                 match DocumentMutationResponse::decode(data.as_slice()) {
                                                     Ok(resp) if resp.success == Some(true) => {
@@ -1392,6 +1428,9 @@ pub(crate) async fn run_devicelink_session(
             }
             PendingQaRpc::OpenDoc(tx) => {
                 let _ = tx.try_send(Err("DeviceLink disconnected".into()));
+            }
+            PendingQaRpc::GetThumbnail(tx) => {
+                let _ = tx.send(Err("DeviceLink disconnected".into()));
             }
             PendingQaRpc::BoolMutation(tx) => {
                 let _ = tx.send(Err("DeviceLink disconnected".into()));

@@ -76,6 +76,8 @@ clang -O2 -fobjc-arc -fapplication-extension -Wall -Wextra \
   -framework Foundation \
   -framework FileProvider \
   -framework UniformTypeIdentifiers \
+  -framework ImageIO \
+  -framework CoreGraphics \
   "$SCRIPT_DIR/RelayFileProvider.m" \
   -o "$APPEX_DIR/Contents/MacOS/RelayFileProvider"
 

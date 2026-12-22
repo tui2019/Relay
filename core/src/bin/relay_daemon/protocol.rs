@@ -413,6 +413,7 @@ pub(crate) enum PendingQaRpc {
         oneshot::Sender<Result<Vec<QuickAccessDocument>, String>>,
     ),
     OpenDoc(mpsc::Sender<Result<Vec<u8>, String>>),
+    GetThumbnail(oneshot::Sender<Result<Vec<u8>, String>>),
     DocMutation(oneshot::Sender<Result<QuickAccessDocument, String>>),
     BoolMutation(oneshot::Sender<Result<(), String>>),
 }

@@ -2,7 +2,8 @@
 //! remote `/sdcard` read/write filesystem RPC protobufs over `DeviceLink`.
 //!
 //! Verified directly from Pixel 9 Pro `base.apk`:
-//! - Read: `GetDocument` (`mho`/`mhp`), `GetChildDocuments` (`mhn`/`mhj`), `OpenDocument` (`mhy`/`mia`/`mhk`)
+//! - Read: `GetDocument` (`mho`/`mhp`), `GetChildDocuments` (`mhn`/`mhj`), `OpenDocument` (`mhy`/`mia`/`mhk`),
+//!   `GetThumbnail` (`mhq`/`mhr`)
 //! - Write: `CreateDocument` (`mhd`/`mhe`), `WriteDocument` (`mja`/`miz`/`mhk`/`miy`/`mjc`),
 //!   `DeleteDocument` (`mhg`/`mhh`), `RenameDocument` (`miu`/`miv`), `MoveDocument` (`mht`/`mhu`)
 //! Requires ZERO hardware attestation.
@@ -68,6 +69,24 @@ pub struct OpenDocumentChunk {
     pub metadata: Option<Vec<u8>>,
     #[prost(message, optional, tag = "2")]
     pub chunk: Option<OpenDocumentChunkData>,
+}
+
+/// `mhq.java`: `GetThumbnail` request (`1=path`, `2=width`, `3=height`, clamped 32..512 on phone).
+#[derive(Clone, PartialEq, Message)]
+pub struct GetThumbnailRequest {
+    #[prost(string, optional, tag = "1")]
+    pub path: Option<String>,
+    #[prost(uint32, optional, tag = "2")]
+    pub width: Option<u32>,
+    #[prost(uint32, optional, tag = "3")]
+    pub height: Option<u32>,
+}
+
+/// `mhr.java`: `GetThumbnail` response (`1=WEBP_LOSSLESS` thumbnail bytes, empty if unavailable).
+#[derive(Clone, PartialEq, Message)]
+pub struct GetThumbnailResponse {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub thumbnail: Option<Vec<u8>>,
 }
 
 /// `mhd.java`: `CreateDocument` request (`1=parent_path`, `2=display_name`, `3=mime_type`).
@@ -153,6 +172,15 @@ pub mod write_document_message {
 pub fn build_path_request(path: &str) -> Vec<u8> {
     QuickAccessPathRequest {
         path: Some(path.to_string()),
+    }
+    .encode_to_vec()
+}
+
+pub fn build_thumbnail_request(path: &str, width: u32, height: u32) -> Vec<u8> {
+    GetThumbnailRequest {
+        path: Some(path.to_string()),
+        width: Some(width.clamp(32, 512)),
+        height: Some(height.clamp(32, 512)),
     }
     .encode_to_vec()
 }
@@ -244,5 +272,14 @@ mod tests {
                 total_size: Some(11)
             }))
         );
+    }
+
+    #[test]
+    fn thumbnail_request_clamps_dimensions() {
+        let wire = build_thumbnail_request("/DCIM/Camera/a.jpg", 16, 1024);
+        let req = GetThumbnailRequest::decode(wire.as_slice()).unwrap();
+        assert_eq!(req.path.as_deref(), Some("/DCIM/Camera/a.jpg"));
+        assert_eq!(req.width, Some(32));
+        assert_eq!(req.height, Some(512));
     }
 }
